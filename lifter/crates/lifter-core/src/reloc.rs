@@ -1,0 +1,228 @@
+//! Relocation application, PLT/GOT and external import resolution.
+
+use std::collections::BTreeMap;
+
+use crate::elf::{Elf32, Reloc};
+
+pub const R_386_32: u32 = 1;
+pub const R_386_PC32: u32 = 2;
+pub const R_386_GLOB_DAT: u32 = 6;
+pub const R_386_JMP_SLOT: u32 = 7;
+pub const R_386_RELATIVE: u32 = 8;
+
+#[derive(Debug, Clone)]
+pub struct ImportFn {
+    pub name: String,
+    pub stub_addr: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportData {
+    pub name: String,
+    pub addr: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Internal(u32),
+    ImportFn(usize),
+    ImportData(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedImage {
+    pub base: u32,
+    pub memory_image: Vec<u8>,
+    pub image_end: u32,
+    pub synth_base: u32,
+    pub data_base: u32,
+    pub imports: Vec<ImportFn>,
+    pub import_data: Vec<ImportData>,
+    pub plt_targets: BTreeMap<u32, Target>,
+    pub got_slots: BTreeMap<u32, Target>,
+    pub applied: BTreeMap<u32, usize>,
+    pub textrel_count: usize,
+    pub unresolved: Vec<String>,
+}
+
+fn rd32_at(b: &[u8], off: usize) -> Option<u32> {
+    b.get(off..off + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+fn wr32_at(b: &mut [u8], off: usize, v: u32) {
+    if let Some(s) = b.get_mut(off..off + 4) {
+        s.copy_from_slice(&v.to_le_bytes());
+    }
+}
+fn align_up(v: u32, a: u32) -> u32 {
+    (v + a - 1) & !(a - 1)
+}
+
+impl LoadedImage {
+    /// Applies SHT_REL/RELA relocations for a load base and allocates synthetic
+    /// import addresses for undefined function/data symbols.
+    /// TEXTREL policy: R_386_RELATIVE/R_386_32 words in executable sections are
+    /// rewritten statically in the lifted image (no runtime mprotect needed).
+    pub fn load(elf: &Elf32, base: u32) -> Result<Self, String> {
+        let image_end = elf.image_end;
+        let synth_base = align_up(base.saturating_add(image_end), 0x1000);
+        let data_base = synth_base + 0x10000;
+        let mut imports: Vec<ImportFn> = Vec::new();
+        let mut import_data: Vec<ImportData> = Vec::new();
+        let mut fn_idx: BTreeMap<String, usize> = BTreeMap::new();
+        let mut data_idx: BTreeMap<String, usize> = BTreeMap::new();
+
+        // Pass 1: assign synthetic addresses for undefined symbols.
+        for r in &elf.relocs {
+            if r.sym_shndx == 0 && !r.sym_name.is_empty() {
+                if r.is_undefined_func() {
+                    if !fn_idx.contains_key(&r.sym_name) {
+                        let idx = imports.len();
+                        let stub_addr = synth_base + (idx as u32) * 64;
+                        fn_idx.insert(r.sym_name.clone(), idx);
+                        imports.push(ImportFn { name: r.sym_name.clone(), stub_addr });
+                    }
+                } else if r.is_undefined_data() && !data_idx.contains_key(&r.sym_name) {
+                    let idx = import_data.len();
+                    let addr = data_base + (idx as u32) * 4;
+                    data_idx.insert(r.sym_name.clone(), idx);
+                    import_data.push(ImportData { name: r.sym_name.clone(), addr });
+                }
+            }
+        }
+
+        let mut memory_image = vec![0u8; base as usize + image_end as usize];
+        memory_image[base as usize..].copy_from_slice(&elf.image);
+
+        let mut applied: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut got_slots = BTreeMap::new();
+        let mut textrel_count = 0usize;
+        let mut unresolved = Vec::new();
+
+        let resolve = |r: &Reloc| -> Option<u32> {
+            if r.r_type == R_386_RELATIVE {
+                return Some(0);
+            }
+            if r.sym_name.is_empty() {
+                return Some(0);
+            }
+            if r.sym_shndx != 0 {
+                return Some(r.sym_value.wrapping_add(base));
+            }
+            if r.is_undefined_func() {
+                return fn_idx.get(&r.sym_name).map(|i| imports[*i].stub_addr);
+            }
+            if r.is_undefined_data() {
+                return data_idx.get(&r.sym_name).map(|i| import_data[*i].addr);
+            }
+            None
+        };
+
+        for r in &elf.relocs {
+            let off = base.wrapping_add(r.offset) as usize;
+            let in_image = off + 4 <= memory_image.len();
+            let addend = match r.addend {
+                Some(a) => a as u32,
+                None => rd32_at(&memory_image, off).unwrap_or(0),
+            };
+            let s_opt = resolve(r);
+            let p = r.offset.wrapping_add(base);
+            let s = s_opt.unwrap_or(0);
+            let val = match r.r_type {
+                R_386_32 => Some(s.wrapping_add(addend)),
+                R_386_PC32 => Some(s.wrapping_add(addend).wrapping_sub(p)),
+                R_386_GLOB_DAT | R_386_JMP_SLOT => Some(s),
+                R_386_RELATIVE => Some(addend.wrapping_add(base)),
+                _ => None,
+            };
+            if let Some(v) = val {
+                if in_image {
+                    wr32_at(&mut memory_image, off, v);
+                }
+                *applied.entry(r.r_type).or_insert(0) += 1;
+            } else if r.r_type >= 35 && r.r_type <= 38 {
+                unresolved.push(format!("TLS reloc {} at {:#x} ({})", r.r_type, r.offset, r.target_name));
+            }
+            // Dynamic relocation sections use sh_info=0; determine the
+            // relocated section by address to count TEXTREL (executable) words.
+            let in_exec = elf.sections.iter().any(|s| {
+                s.addr != 0 && (s.flags & 4) != 0 && r.offset >= s.addr && r.offset < s.addr.saturating_add(s.size)
+            });
+            if in_exec {
+                textrel_count += 1;
+            }
+            // Remember GOT-like slots for lifting call [got] / function pointers.
+            if matches!(r.r_type, R_386_GLOB_DAT | R_386_JMP_SLOT | R_386_RELATIVE | R_386_32) {
+                let target = if !r.sym_name.is_empty() && r.sym_shndx != 0 && r.sym_type == 2 {
+                    Some(Target::Internal(r.sym_value))
+                } else if r.is_undefined_func() {
+                    fn_idx.get(&r.sym_name).map(|i| Target::ImportFn(*i))
+                } else if r.is_undefined_data() {
+                    data_idx.get(&r.sym_name).map(|i| Target::ImportData(*i))
+                } else if r.r_type == R_386_RELATIVE {
+                    Some(Target::Internal(addend.wrapping_add(base)))
+                } else {
+                    None
+                };
+                if let Some(t) = target {
+                    got_slots.insert(r.offset, t);
+                }
+            }
+        }
+
+        let mut plt_targets = BTreeMap::new();
+        let got_plt_base = elf.section(".got.plt").or_else(|| elf.section(".got")).map(|s| s.addr).unwrap_or(0);
+        for sec in &elf.sections {
+            if !sec.name.starts_with(".plt") { continue; }
+            let start = sec.addr as usize;
+            let end = start + sec.size as usize;
+            let Some(bytes) = elf.image.get(start..end) else { continue };
+            for i in 0..bytes.len().saturating_sub(5) {
+                // ff 25 disp32: jmp *disp32 (absolute GOT slot)
+                // ff a3 disp32: jmp *disp32(%ebx) (PIC .got.plt-relative, ebx = GOT base)
+                let got = if bytes[i] == 0xff && bytes[i + 1] == 0x25 {
+                    Some(u32::from_le_bytes([bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5]]))
+                } else if bytes[i] == 0xff && bytes[i + 1] == 0xa3 {
+                    let disp = i32::from_le_bytes([bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5]]);
+                    Some(got_plt_base.wrapping_add(disp as u32))
+                } else {
+                    None
+                };
+                if let Some(got) = got {
+                    if let Some(t) = got_slots.get(&got) {
+                        plt_targets.insert(sec.addr + i as u32, *t);
+                    }
+                }
+            }
+        }
+
+        let synth_end = {
+            let a = synth_base + (imports.len() as u32) * 64;
+            let b = data_base + (import_data.len() as u32) * 4;
+            a.max(b).max(data_base + 4)
+        };
+        let _ = synth_end;
+        Ok(LoadedImage {
+            base,
+            memory_image,
+            image_end,
+            synth_base,
+            data_base,
+            imports,
+            import_data,
+            plt_targets,
+            got_slots,
+            applied,
+            textrel_count,
+            unresolved,
+        })
+    }
+
+    pub fn memory_pages(&self) -> u64 {
+        let used = self
+            .data_base
+            .saturating_add((self.import_data.len() as u32 + 16) * 4);
+        // At least 4 MiB so tests can place a stack above the image.
+        let min_bytes = used.max(0x40_0000);
+        ((min_bytes as u64 + 0xffff) / 0x10000).max(1)
+    }
+}

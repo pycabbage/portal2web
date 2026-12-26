@@ -1,0 +1,67 @@
+{
+  "elf": "vendor/depots/661/27196539/bin/linux32/libtier0.so",
+  "oracle": "unicorn 2.1.4 (UC_ARCH_X86/UC_MODE_32)",
+  "runtime": "node WebAssembly (V8)",
+  "fde_count": 1361,
+  "scan_supported_functions": 1047,
+  "functions_tested": 3,
+  "functions_all_match": 3,
+  "cases": 24,
+  "matches": 24,
+  "mismatches": 0,
+  "skipped_native_error": 18,
+  "match_rate": 1.0,
+  "results": [
+    {
+      "addr": "0x2c0f0",
+      "size": 90,
+      "funcs_lifted": 2,
+      "insns": 28,
+      "cases": 8,
+      "matches": 8,
+      "mismatches": 0,
+      "skipped_native_error": 3,
+      "used_imports": [
+        "memcpy"
+      ],
+      "import_calls": {
+        "memcpy": 6
+      },
+      "first_mismatch": null
+    },
+    {
+      "addr": "0x2c150",
+      "size": 90,
+      "funcs_lifted": 2,
+      "insns": 28,
+      "cases": 8,
+      "matches": 8,
+      "mismatches": 0,
+      "skipped_native_error": 10,
+      "used_imports": [
+        "memmove"
+      ],
+      "import_calls": {
+        "memmove": 7
+      },
+      "first_mismatch": null
+    },
+    {
+      "addr": "0x2c1b0",
+      "size": 83,
+      "funcs_lifted": 2,
+      "insns": 28,
+      "cases": 8,
+      "matches": 8,
+      "mismatches": 0,
+      "skipped_native_error": 5,
+      "used_imports": [
+        "memset"
+      ],
+      "import_calls": {
+        "memset": 8
+      },
+      "first_mismatch": null
+    }
+  ]
+}

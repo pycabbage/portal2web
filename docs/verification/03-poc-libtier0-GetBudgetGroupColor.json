@@ -1,0 +1,61 @@
+{
+  "elf_class": "ELF32",
+  "exports": [
+    "memory",
+    "run"
+  ],
+  "func_addr": "0x1b9e0",
+  "func_size": 113,
+  "image_bytes": 391172,
+  "image_end": "0x5f804",
+  "input": "/home/ubuntu/portal2web/vendor/depots/661/27196539/bin/linux32/libtier0.so",
+  "ir_ops": 37,
+  "machine": "EM_386",
+  "memory_pages": 16,
+  "needed": [
+    "libdl.so.2",
+    "libpthread.so.0",
+    "ld-linux.so.2",
+    "libc.so.6"
+  ],
+  "prototype_subset": "x86-32 integer subset: mov r/m32, add/sub/and/or/xor reg,imm32, shl/shr/sar reg,imm8, cdq, ret",
+  "reloc_counts": [
+    [
+      "R_386_0",
+      108
+    ],
+    [
+      "R_386_1",
+      396
+    ],
+    [
+      "R_386_2",
+      767
+    ],
+    [
+      "R_386_6",
+      25
+    ],
+    [
+      "R_386_7",
+      41
+    ],
+    [
+      "R_386_8",
+      1710
+    ],
+    [
+      "R_386_35",
+      4
+    ],
+    [
+      "R_386_36",
+      1
+    ]
+  ],
+  "symbol": "_ZN9CVProfile19GetBudgetGroupColorEiRiS0_S0_S0_",
+  "symtab_funcs_total": 411,
+  "symtab_funcs_with_size": 284,
+  "wasm_bytes": 391514,
+  "x86_instructions": 37
+}

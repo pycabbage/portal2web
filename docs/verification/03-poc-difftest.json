@@ -1,0 +1,35 @@
+{
+ "cases": 330,
+ "wasm_valid": true,
+ "mismatches": 0,
+ "poc_wasm_sha256": "d5864304e824229547dbc9f6c604149b36ce37b1af9b7dd736f306ca78882cb7",
+ "poc_wasm_bytes": 391514,
+ "oracle": "unicorn 2.1.4 (UC_ARCH_X86/UC_MODE_32)",
+ "runtime": "node 26 WebAssembly (V8)",
+ "sample_inputs": {
+  "0": [
+   160,
+   160,
+   160,
+   255
+  ],
+  "1": [
+   255,
+   160,
+   160,
+   255
+  ],
+  "0x80000000": [
+   160,
+   160,
+   160,
+   255
+  ],
+  "0x7fffffff": [
+   223,
+   223,
+   223,
+   255
+  ]
+ }
+}

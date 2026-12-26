@@ -6,6 +6,10 @@ import tailwindcss from "@tailwindcss/vite"
 
 export default defineConfig({
   devtools: true,
+  envPrefix: ["VITE_", "ASSET_BASE_URL"],
+  worker: {
+    format: "es",
+  },
   plugins: [
     react({
       compiler: true,
