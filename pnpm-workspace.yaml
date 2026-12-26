@@ -1,0 +1,10 @@
+packages:
+  - "app"
+  - app/*
+allowBuilds:
+  core-js: set this to true or false
+  esbuild: true
+  workerd: true
+catalog:
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.5000
+  vite-plus: 1.12.0
