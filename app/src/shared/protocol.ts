@@ -71,6 +71,8 @@ export interface PerfStats {
   readonly width: number
   readonly height: number
   readonly deviceLabel: string | null
+  /** GPU upload path chosen by the Render Worker feature probe (V12 §7.3). */
+  readonly uploadMode?: "shared" | "copy" | "n/a"
 }
 
 export type GameState = "booting" | "running" | "error"
@@ -79,6 +81,8 @@ export interface WorkerInitConfig {
   readonly assetBaseUrl: string
   readonly maxConcurrency?: number
   readonly readTimeoutMs?: number
+  /** Explicit opt-in (`?autorun=1`) to invoke the lifted target entry after wasm boot. */
+  readonly autorun?: boolean
 }
 
 // ---- SharedArrayBuffer control block ----
@@ -222,7 +226,7 @@ export class SharedReadControl {
 
 // ---- Message protocol ----
 
-export type SyncReadKind = "asset" | "wasm"
+export type SyncReadKind = "asset" | "wasm" | "memoryImage"
 
 export type ToAssetWorkerMessage =
   | {
@@ -237,9 +241,12 @@ export type ToGameWorkerMessage =
   | {
       readonly type: "init"
       readonly config: WorkerInitConfig
-      readonly canvas: OffscreenCanvas
       readonly control: SharedArrayBuffer
       readonly assetPort: MessagePort
+      /** SAB GPU command ring shared with the Render Worker (Recorder side). */
+      readonly gpuCommands: SharedArrayBuffer
+      readonly width: number
+      readonly height: number
       /** SDL2/Steam host shim SAB (event/input/audio/gamepad/clipboard). */
       readonly sdlShared?: SharedArrayBuffer
     }
@@ -274,9 +281,32 @@ export type AssetWorkerToMainMessage =
   | { readonly type: "stats"; readonly stats: DownloadStats }
   | { readonly type: "fatal"; readonly message: string }
 
+export type ToRenderWorkerMessage =
+  | {
+      readonly type: "init"
+      readonly canvas: OffscreenCanvas
+      readonly gpuCommands: SharedArrayBuffer
+      readonly width: number
+      readonly height: number
+    }
+  | { readonly type: "attachMemory"; readonly memory: WebAssembly.Memory }
+  | { readonly type: "destroy" }
+
+export type RenderWorkerToMainMessage =
+  | {
+      readonly type: "state"
+      readonly state: GameState
+      readonly backend?: PerfStats["backend"]
+      readonly deviceLabel?: string | null
+      readonly uploadMode?: "shared" | "copy" | "n/a"
+      readonly message?: string
+    }
+  | { readonly type: "perf"; readonly perf: PerfStats }
+
 export type GameWorkerToMainMessage =
   | { readonly type: "state"; readonly state: GameState; readonly message?: string }
   | { readonly type: "perf"; readonly perf: PerfStats }
+  | { readonly type: "wasmMemory"; readonly memory: WebAssembly.Memory }
   | {
       readonly type: "probeResult"
       readonly logicalPath: string

@@ -1,7 +1,7 @@
-import type { HostAllocator, WasmMemory } from "./memory"
-import type { SdlSharedState } from "./sab"
-import { SDL_CLIPBOARD_SEQ } from "./sab"
-import type { SdlHostCallbacks } from "./callbacks"
+import type { HostAllocator, WasmMemory } from "./memory.ts"
+import type { SdlSharedState } from "./sab.ts"
+import { SDL_CLIPBOARD_SEQ } from "./sab.ts"
+import type { SdlHostCallbacks } from "./callbacks.ts"
 
 export class SdlClipboard {
   private readonly memory: WasmMemory

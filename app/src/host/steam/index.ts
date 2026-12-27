@@ -1,3 +1,3 @@
-export * from "./interfaces"
-export * from "./shim"
-export * from "./store"
+export * from "./interfaces.ts"
+export * from "./shim.ts"
+export * from "./store.ts"

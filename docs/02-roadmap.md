@@ -22,7 +22,7 @@
 - ┆ [ ] **0.6 ミドルウェア代替評価**
   - Miles/Bink を外部置換(substitution)で賄える結論を取る(import 面からの隔離手法確認)。
 - [ ] **0.7 R2 デポ準備**
-  - bucket 構成、キャッシュ戦略、アップロード CLI(`wrangler`)。
+  - bucket 構成、キャッシュ戦略、アップロード CLI(AWS CLI / rclone 等。`wrangler` は使用しない)。
 - [ ] **0.8 checksums.txt 照合** — デポ完全性の最終保証。
 - ┆ [ ] **0.9 三方 Depot 取得と対照評価(DR-001)**
   - DepotDownloader で mac/linux depot(実行モジュール一式)を取得し、Win32 との lift 適性比較(シンボル/EH/命令ミックス)を Gate 0 資料に添付。
@@ -41,7 +41,7 @@
 - [ ] **wasm threads ランタイム(v1 必須, DR-011)**: 共有メモリ(shared Memory import)、複数 Worker での同一モジュール instantiate、事前ウォーム Worker プール、スレッド生成/join、futex(Atomics.wait/notify)、TLS スロット、lifter の atomic/TLS 対応
 - [ ] host FS shim(OPFS書き込み + R2リードスルー)
 
-**Gate 1**: `wrangler deploy` したSPAが loader まで起動し、全依存が R2 配信で届くこと。
+**Gate 1**: `cf deploy` したSPAが loader まで起動し、全依存が R2 配信で届くこと。
 
 ## Phase 2 — 起動到達(コンソール)
 

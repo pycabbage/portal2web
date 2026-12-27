@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "cf dev",
-    "build": "cf build",
+    "build": "VITE_DEVTOOLS_ROLLDOWN=true cf build",
     "deploy": "cf deploy",
     "check": "cf workers types && vp check",
     "test": "vp test"

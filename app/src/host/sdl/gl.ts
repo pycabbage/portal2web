@@ -1,5 +1,5 @@
-import type { SdlHostCallbacks } from "./callbacks"
-import type { WasmMemory } from "./memory"
+import type { SdlHostCallbacks } from "./callbacks.ts"
+import type { WasmMemory } from "./memory.ts"
 
 export class SdlGl {
   private readonly memory: WasmMemory

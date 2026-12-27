@@ -1,7 +1,7 @@
-import type { WasmMemory } from "./memory"
-import { SDL_EVENT_BYTES } from "./structs"
-import type { SdlSharedState } from "./sab"
-import { SDL_HDR_EVENT_HEAD } from "./sab"
+import type { WasmMemory } from "./memory.ts"
+import { SDL_EVENT_BYTES } from "./structs.ts"
+import type { SdlSharedState } from "./sab.ts"
+import { SDL_HDR_EVENT_HEAD } from "./sab.ts"
 
 export type EventWatchInvoker = (filter: number, userdata: number, eventPtr: number) => number
 

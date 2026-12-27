@@ -9,9 +9,9 @@ import {
   SDL_SAB_INPUT_OFFSET,
   SdlSharedState,
   createSdlSharedBuffer,
-} from "./sab"
-import { AudioRing } from "./audio"
-import { makeWindowEvent, eventWindowID } from "./structs"
+} from "./sab.ts"
+import { AudioRing } from "./audio.ts"
+import { makeWindowEvent, eventWindowID } from "./structs.ts"
 
 describe("SDL shared memory layout", () => {
   it("has stable non-overlapping offsets", () => {

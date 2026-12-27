@@ -1,0 +1,4 @@
+name = "shared_memory_smoke"
+kind = "shared_memory_smoke"
+fixture = "lifter/verify/fixtures/shared_memory_smoke.s"
+max_pages = 256

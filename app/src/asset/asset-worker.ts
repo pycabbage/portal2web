@@ -77,6 +77,12 @@ function entryFromObject(obj: {
   return { sha256: obj.sha256, size: obj.size, key: obj.key }
 }
 
+function findMemoryImage(index: ManifestIndex, sha256: string): DownloadEntry | null {
+  const wasm = index.manifest.wasm.find((entry) => entry.memoryImage?.sha256 === sha256)
+  const image = wasm?.memoryImage
+  return image ? entryFromObject(image) : null
+}
+
 function classifyReadError(error: unknown): number {
   if (error instanceof DownloadError) {
     if (error.code === "not_found") {
@@ -267,7 +273,9 @@ function makeAssetServiceLayer(
           const entry =
             kind === "asset"
               ? index.assetByPath.get(normalizeLogicalPath(id))
-              : index.wasmById.get(id)
+              : kind === "wasm"
+                ? index.wasmById.get(id)
+                : findMemoryImage(index, id)
           if (!entry) {
             return yield* Effect.fail(
               new DownloadError({

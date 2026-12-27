@@ -10,7 +10,7 @@
 - **Cranelift は wasm 出力バックエンドではない**(対応 ISA は x86_64/aarch64/s390x/riscv64/Pulley のみ)。wasm を生成する主役にはできない。wasm 実行検証の選択肢(Wasmtime)として補助的に使う程度。
 - **既存 OSS(RetDec / Remill+McSema / llvm-mctoll / QEMU-unicorn)は「参照・検証 oracle」に限定**するのが妥当。網羅性・保守性・ライセンス・x86-32/SSE 対応の点で生産パイプライン本体には不向き。
 - **2026 年時点の実用的手法も (a) と同型**(Rust + iced-x86 + wasm-encoder による直接静的再コンパイル。WebWindows, UEWASM, gm-recomp 等)。ただし対象が Win32 PE 中心だったり x86-32 共有ライブラリ非対応だったりするため、そのまま流用せず自前実装が必要。
-- **PoC 成功**: `libtier0.so` のシンボル付き関数 `_ZN9CVProfile19GetBudgetGroupColorEiRiS0_S0_S0_` (0x1b9e0, 113 bytes, 37 命令)を Rust (`iced-x86` + 自前 IR + `wasm-encoder`) で wasm 化し、Node 26 (V8) で有効性確認・実行、**330 ケースで Unicorn 2.1.4 の x86 実行結果と全一致(0 mismatch)**。成果物は `lifter/crates/lifter-core`, `lifter/crates/lifter-cli`、記録は `docs/verification/03-poc-libtier0-GetBudgetGroupColor.json` と `docs/verification/03-poc-difftest.json`。
+- **PoC 成功**: `libtier0.so` のシンボル付き関数 `_ZN9CVProfile19GetBudgetGroupColorEiRiS0_S0_S0_` (0x1b9e0, 113 bytes, 37 命令)を Rust (`iced-x86` + 自前 IR + `wasm-encoder`) で wasm 化し、Node 26 (V8) で有効性確認・実行、**330 ケースで Unicorn 2.1.4 の x86 実行結果と全一致(0 mismatch)**。成果物は `lifter/crates/lifter-core`, `lifter/crates/lifter-cli`、記録は `dist/verify/03-poc-libtier0-GetBudgetGroupColor.json` と `dist/verify/03-poc-difftest.json`。
 
 ---
 
@@ -121,7 +121,7 @@
 cd lifter && cargo build --release -p lifter-cli
 ./target/release/lift-poc /home/ubuntu/portal2web/vendor/depots/661/27196539/bin/linux32/libtier0.so \
   _ZN9CVProfile19GetBudgetGroupColorEiRiS0_S0_S0_ /tmp/opencode/poc.wasm \
-  /home/ubuntu/portal2web/docs/verification/03-poc-libtier0-GetBudgetGroupColor.json
+  /home/ubuntu/portal2web/dist/verify/03-poc-libtier0-GetBudgetGroupColor.json
 # => lifted ... @ 0x1b9e0 size=113 insns=37 ir_ops=37 -> 391514 bytes wasm
 ```
 
@@ -136,8 +136,8 @@ cd lifter && cargo build --release -p lifter-cli
 
 - **wasm 妥当性**: Node 26 (V8) `WebAssembly.validate` = **true**、`WebAssembly.Instance` 生成成功。
 - **差分テスト**: 入力 330 値(固定 30 値: 0,1,2,3,4,5,7,8,15,16,31,32,62,63,64,65,127,128,255,256,0xffffffff,0xfffffffe,0x80000000,0x7fffffff,0x12345678,0xdeadbeef,(-64),(-65),1000000,(-1000000) + seed 42 のランダム 300 値)について、x86 実バイトを Unicorn 2.1.4 (UC_ARCH_X86/UC_MODE_32、ELF イメージをベース 0 にマップ、ESP=0x7f000 で 0x1b9e0 から 0xdeadbeef まで実行)と、生成 wasm(ESP 相当のスタックに同じ引数を置いて `run(esp)`)の結果を比較。
-- **結果: 330/330 一致、mismatch 0**。例: idx 0 → [160,160,160,255], idx 1 → [255,160,160,255], 0x80000000 → [160,160,160,255], 0x7fffffff → [223,223,223,255](`docs/verification/03-poc-difftest.json`)。
-- 記録: `docs/verification/03-poc-libtier0-GetBudgetGroupColor.json`、`docs/verification/03-poc-difftest.json`。
+- **結果: 330/330 一致、mismatch 0**。例: idx 0 → [160,160,160,255], idx 1 → [255,160,160,255], 0x80000000 → [160,160,160,255], 0x7fffffff → [223,223,223,255](`dist/verify/03-poc-difftest.json`)。
+- 記録: `dist/verify/03-poc-libtier0-GetBudgetGroupColor.json`、`dist/verify/03-poc-difftest.json`。
 
 ### 4.4 PoC の限界(正直な範囲)
 

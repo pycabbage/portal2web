@@ -504,6 +504,10 @@ export function createDownloadManager(
     const runTask = (task: TaskRecord): Effect.Effect<void, DownloadError, Scope.Scope> => {
       const download = Effect.retry(
         downloadAttempt(task, baseUrl, cache).pipe(
+          // Close the OPFS write handle before onExit notifies waiters; an
+          // open write handle holds the file's sync-access lock, so the next
+          // sync read (e.g. memory image during boot) would fail.
+          Effect.scoped,
           Effect.tapError((error) =>
             Effect.logWarning(`download attempt failed ${task.entry.key}: ${error.message}`)
           )

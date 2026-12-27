@@ -1,7 +1,7 @@
 # 検証 09 — SDL2 の実利用範囲と Web 向け SDL2 実装の評価
 
 - 実施日: 2026-12-27
-- 対象: `vendor/depots/661/27196539` の ELF 39 本（`bin/linux32/*.so` 36 + `portal2/bin/linux32/*.so` 3）および `docs/verification/02-binary-census-abi-elf.tsv`
+- 対象: `vendor/depots/661/27196539` の ELF 39 本（`bin/linux32/*.so` 36 + `portal2/bin/linux32/*.so` 3）および `dist/verify/02-binary-census-abi-elf.tsv`
 - 参照: `docs/00-research-vendor-tree.md`, `docs/01-draft-approach.md`, `docs/03-decision-records.md`（DR-001/003/004/005）, `docs/verification/02-binary-census.md`, `docs/verification/04-graphics-abi.md`, `docs/verification/06-middleware-and-platform-libs.md`
 - 手法: `readelf -W --dyn-syms/-r/-r -S/-l/--debug-dump=frames-interp`、`objdump -d`、Capstone 5.0.7（i386 逆アセンブリ + FDE 範囲突合）、`strings -a`、Python による再配置サイト集計。ベンダー配下は読み取り専用。動的実行は未実施（静的解析のみ）。
 - 注: 本稿のモジュール内アドレスは各 `.so` の ELF VA。シンボル数・呼び出しサイト数は UND シンボルと `.rel.dyn`/`.rel.plt` の静的参照の計測値。

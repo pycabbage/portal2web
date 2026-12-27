@@ -1,0 +1,5 @@
+name = "cp0_cp1_smoke"
+kind = "cp0_cp1_smoke"
+fx_c = "lifter/verify/fixtures/cp0_fx.c"
+ua_s = "lifter/verify/fixtures/cp0_ua8.s"
+runtime_wasm = "runtime/threads/build/runtime-threads.wasm"

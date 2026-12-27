@@ -1,0 +1,37 @@
+name = "tso_analysis"
+kind = "tso_analysis"
+tier = "bin/linux32/libtier0.so"
+shader = "bin/linux32/shaderapivk.so"
+fixture = "lifter/verify/fixtures/tso_fx.c"
+target = "tso_store_load"
+focus_files = ["libtier0.so", "shaderapivk.so", "materialsystem.so"]
+
+[[samples]]
+name = "CThreadFastMutex_Lock_spin_hint_and_cmpxchg"
+file = "tier"
+start = 0x17ab0
+end = 0x17ae0
+
+[[samples]]
+name = "CThreadSpinRWLock_SpinLockForWrite_head"
+file = "tier"
+start = 0x17cb2
+end = 0x17d06
+
+[[samples]]
+name = "CThreadSpinRWLock_read_unlock_atomic_sub"
+file = "shader"
+start = 0x7855b
+end = 0x78580
+
+[[samples]]
+name = "CThreadSpinRWLock_write_unlock_plain_stores"
+file = "shader"
+start = 0x786d1
+end = 0x786f0
+
+[[samples]]
+name = "CThreadFastMutex_release_implicit_xchg"
+file = "tier"
+start = 0x16a10
+end = 0x16afc

@@ -59,6 +59,17 @@ impl Reloc {
 }
 
 #[derive(Debug, Clone)]
+pub struct TlsInfo {
+    pub vaddr: u32,
+    pub offset: u32,
+    pub filesz: u32,
+    pub memsz: u32,
+    pub align: u32,
+    /// Initialized TLS image (.tdata), copied from the mapped image/file.
+    pub tdata: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Elf32 {
     pub image: Vec<u8>,
     pub sections: Vec<Section>,
@@ -68,6 +79,7 @@ pub struct Elf32 {
     pub reloc_counts: BTreeMap<u32, usize>,
     pub needed: Vec<String>,
     pub image_end: u32,
+    pub tls: Option<TlsInfo>,
 }
 
 fn rd16(b: &[u8], off: usize) -> Result<u16, String> {
@@ -97,7 +109,10 @@ impl Elf32 {
             return Err("not an ELF file".into());
         }
         if bytes[4] != 1 || bytes[5] != 1 {
-            return Err(format!("expected ELF32 little-endian, got class={} data={}", bytes[4], bytes[5]));
+            return Err(format!(
+                "expected ELF32 little-endian, got class={} data={}",
+                bytes[4], bytes[5]
+            ));
         }
         let e_machine = rd16(bytes, 18)?;
         if e_machine != 3 {
@@ -114,9 +129,19 @@ impl Elf32 {
         // Program headers -> flat virtual image at base 0.
         let mut image_end = 0u32;
         let mut loads = Vec::new();
+        let mut raw_tls: Option<(u32, u32, u32, u32, u32)> = None;
         for i in 0..e_phnum {
             let ph = e_phoff + i * e_phentsize;
             let p_type = rd32(bytes, ph)?;
+            if p_type == 7 {
+                let p_offset = rd32(bytes, ph + 4)?;
+                let p_vaddr = rd32(bytes, ph + 8)?;
+                let p_filesz = rd32(bytes, ph + 16)?;
+                let p_memsz = rd32(bytes, ph + 20)?;
+                let p_align = rd32(bytes, ph + 28)?;
+                raw_tls = Some((p_vaddr, p_offset, p_filesz, p_memsz, p_align));
+                continue;
+            }
             if p_type != 1 {
                 continue;
             }
@@ -166,7 +191,17 @@ impl Elf32 {
             } else {
                 String::new()
             };
-            sections.push(Section { name, sh_type, flags, addr, offset, size, link, info, entsize });
+            sections.push(Section {
+                name,
+                sh_type,
+                flags,
+                addr,
+                offset,
+                size,
+                link,
+                info,
+                entsize,
+            });
         }
 
         // Symbols from .symtab / .dynsym, relocation entries and DT_NEEDED.
@@ -180,11 +215,19 @@ impl Elf32 {
             match sec.sh_type {
                 2 | 11 => {
                     // SHT_SYMTAB / SHT_DYNSYM
-                    let Some(strtab) = sections.get(sec.link as usize) else { continue };
+                    let Some(strtab) = sections.get(sec.link as usize) else {
+                        continue;
+                    };
                     let str_off = strtab.offset as usize;
                     let str_end = str_off + strtab.size as usize;
-                    let Some(str_bytes) = bytes.get(str_off..str_end) else { continue };
-                    let entsize = if sec.entsize == 0 { 16 } else { sec.entsize as usize };
+                    let Some(str_bytes) = bytes.get(str_off..str_end) else {
+                        continue;
+                    };
+                    let entsize = if sec.entsize == 0 {
+                        16
+                    } else {
+                        sec.entsize as usize
+                    };
                     let n = sec.size as usize / entsize;
                     let mut table = Vec::new();
                     for i in 0..n {
@@ -194,7 +237,11 @@ impl Elf32 {
                         let size = rd32(bytes, e + 8)?;
                         let info = *bytes.get(e + 12).unwrap_or(&0);
                         let shndx = rd16(bytes, e + 14)?;
-                        let name = if st_name < str_bytes.len() { cstr(str_bytes, st_name) } else { String::new() };
+                        let name = if st_name < str_bytes.len() {
+                            cstr(str_bytes, st_name)
+                        } else {
+                            String::new()
+                        };
                         let sym = Symbol {
                             name,
                             value,
@@ -214,14 +261,22 @@ impl Elf32 {
                 }
                 9 | 4 => {
                     // SHT_REL / SHT_RELA (ELF32)
-                    let entsize = if sec.entsize == 0 { if sec.sh_type == 4 { 12 } else { 8 } } else { sec.entsize as usize };
+                    let entsize = if sec.entsize == 0 {
+                        if sec.sh_type == 4 { 12 } else { 8 }
+                    } else {
+                        sec.entsize as usize
+                    };
                     let n = sec.size as usize / entsize;
                     for i in 0..n {
                         let e = sec.offset as usize + i * entsize;
                         let offset = rd32(bytes, e)?;
                         let info = rd32(bytes, e + 4)?;
                         *reloc_counts.entry(info & 0xff).or_insert(0) += 1;
-                        let addend = if sec.sh_type == 4 { Some(rd32(bytes, e + 8)? as i32) } else { None };
+                        let addend = if sec.sh_type == 4 {
+                            Some(rd32(bytes, e + 8)? as i32)
+                        } else {
+                            None
+                        };
                         raw_rel.push((si, offset, info, addend));
                     }
                 }
@@ -252,12 +307,18 @@ impl Elf32 {
             let target_sec = sections.get(rsec).map(|s| s.info as usize).unwrap_or(0);
             let link = sections.get(rsec).map(|s| s.link as usize).unwrap_or(0);
             let sym_idx = info >> 8;
-            let sym = sym_by_sec.get(&link).and_then(|t| t.get(sym_idx as usize)).cloned();
+            let sym = sym_by_sec
+                .get(&link)
+                .and_then(|t| t.get(sym_idx as usize))
+                .cloned();
             let (sym_name, sym_value, sym_type, sym_shndx) = match sym {
                 Some(s) => (s.name, s.value, s.st_type, s.shndx),
                 None => (String::new(), 0, 0, 0),
             };
-            let target_name = sections.get(target_sec).map(|s| s.name.clone()).unwrap_or_default();
+            let target_name = sections
+                .get(target_sec)
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
             relocs.push(Reloc {
                 offset,
                 r_type: info & 0xff,
@@ -272,11 +333,41 @@ impl Elf32 {
             });
         }
 
-        Ok(Elf32 { image, sections, symbols, dynsym, relocs, reloc_counts, needed, image_end })
+        let tls = raw_tls.map(|(vaddr, offset, filesz, memsz, align)| {
+            let mut tdata = Vec::new();
+            if filesz > 0 {
+                if let Some(s) = bytes.get(offset as usize..offset as usize + filesz as usize) {
+                    tdata.extend_from_slice(s);
+                } else if let Some(s) = image.get(vaddr as usize..(vaddr + filesz) as usize) {
+                    tdata.extend_from_slice(s);
+                }
+            }
+            TlsInfo {
+                vaddr,
+                offset,
+                filesz,
+                memsz,
+                align: align.max(1),
+                tdata,
+            }
+        });
+        Ok(Elf32 {
+            image,
+            sections,
+            symbols,
+            dynsym,
+            relocs,
+            reloc_counts,
+            needed,
+            image_end,
+            tls,
+        })
     }
 
     pub fn find_func(&self, name: &str) -> Option<&Symbol> {
-        self.symbols.iter().find(|s| s.is_func() && s.size > 0 && s.name == name)
+        self.symbols
+            .iter()
+            .find(|s| s.is_func() && s.size > 0 && s.name == name)
     }
 
     pub fn find_func_at(&self, addr: u32) -> Option<&Symbol> {
@@ -293,7 +384,11 @@ impl Elf32 {
     }
 
     pub fn symbol_count_funcs(&self) -> (usize, usize) {
-        let all = self.symbols.iter().filter(|s| s.from_symtab && s.is_func()).count();
+        let all = self
+            .symbols
+            .iter()
+            .filter(|s| s.from_symtab && s.is_func())
+            .count();
         let sized = self
             .symbols
             .iter()

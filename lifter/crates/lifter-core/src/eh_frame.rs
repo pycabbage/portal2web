@@ -40,9 +40,13 @@ fn uleb(d: &[u8], p: &mut usize) -> Result<u64, String> {
         let b = *d.get(*p).ok_or("eh_frame truncated uleb")?;
         *p += 1;
         v |= ((b & 0x7f) as u64) << shift;
-        if b & 0x80 == 0 { return Ok(v); }
+        if b & 0x80 == 0 {
+            return Ok(v);
+        }
         shift += 7;
-        if shift > 63 { return Err("eh_frame uleb overflow".into()); }
+        if shift > 63 {
+            return Err("eh_frame uleb overflow".into());
+        }
     }
 }
 fn sleb(d: &[u8], p: &mut usize) -> Result<i64, String> {
@@ -54,16 +58,24 @@ fn sleb(d: &[u8], p: &mut usize) -> Result<i64, String> {
         v |= ((b & 0x7f) as i64) << shift;
         shift += 7;
         if b & 0x80 == 0 {
-            if shift < 64 && (b & 0x40) != 0 { v |= !0i64 << shift; }
+            if shift < 64 && (b & 0x40) != 0 {
+                v |= !0i64 << shift;
+            }
             return Ok(v);
         }
-        if shift > 63 { return Err("eh_frame sleb overflow".into()); }
+        if shift > 63 {
+            return Err("eh_frame sleb overflow".into());
+        }
     }
 }
 fn cstr(d: &[u8], p: &mut usize) -> Result<String, String> {
     let start = *p;
-    while *p < d.len() && d[*p] != 0 { *p += 1; }
-    if *p >= d.len() { return Err("eh_frame unterminated string".into()); }
+    while *p < d.len() && d[*p] != 0 {
+        *p += 1;
+    }
+    if *p >= d.len() {
+        return Err("eh_frame unterminated string".into());
+    }
     let s = String::from_utf8_lossy(&d[start..*p]).into_owned();
     *p += 1;
     Ok(s)
@@ -72,15 +84,43 @@ fn cstr(d: &[u8], p: &mut usize) -> Result<String, String> {
 fn read_raw(d: &[u8], p: &mut usize, enc: u8) -> Result<u64, String> {
     let fmt = enc & 0x0f;
     let v = match fmt {
-        0x00 => { let v = rd_u32(d, *p)? as u64; *p += 4; v }
+        0x00 => {
+            let v = rd_u32(d, *p)? as u64;
+            *p += 4;
+            v
+        }
         0x01 => uleb(d, p)?,
-        0x02 => { let v = rd_u16(d, *p)? as u64; *p += 2; v }
-        0x03 => { let v = rd_u32(d, *p)? as u64; *p += 4; v }
-        0x04 => { let v = rd_u64(d, *p)?; *p += 8; v }
+        0x02 => {
+            let v = rd_u16(d, *p)? as u64;
+            *p += 2;
+            v
+        }
+        0x03 => {
+            let v = rd_u32(d, *p)? as u64;
+            *p += 4;
+            v
+        }
+        0x04 => {
+            let v = rd_u64(d, *p)?;
+            *p += 8;
+            v
+        }
         0x09 => sleb(d, p)? as u64,
-        0x0a => { let v = rd_u16(d, *p)? as i16 as i64 as u64; *p += 2; v }
-        0x0b => { let v = rd_u32(d, *p)? as i32 as i64 as u64; *p += 4; v }
-        0x0c => { let v = rd_u64(d, *p)? as i64 as u64; *p += 8; v }
+        0x0a => {
+            let v = rd_u16(d, *p)? as i16 as i64 as u64;
+            *p += 2;
+            v
+        }
+        0x0b => {
+            let v = rd_u32(d, *p)? as i32 as i64 as u64;
+            *p += 4;
+            v
+        }
+        0x0c => {
+            let v = rd_u64(d, *p)? as i64 as u64;
+            *p += 8;
+            v
+        }
         _ => return Err(format!("eh_frame pointer format {fmt:#x} unsupported")),
     };
     Ok(v)
@@ -88,7 +128,9 @@ fn read_raw(d: &[u8], p: &mut usize, enc: u8) -> Result<u64, String> {
 
 // Size in bytes of a pointer encoded with `enc`, and its decoded value.
 fn read_encoded(d: &[u8], p: &mut usize, enc: u8, field_addr: u64) -> Result<u64, String> {
-    if enc == 0xff { return Ok(0); }
+    if enc == 0xff {
+        return Ok(0);
+    }
     let v = read_raw(d, p, enc)?;
     let mut val = v as i64;
     if enc & 0x70 == 0x10 {
@@ -119,7 +161,9 @@ fn parse_cie(d: &[u8], mut p: usize, rec_end: usize) -> Result<Cie, String> {
         let _ = rec_end;
         for ch in aug.as_bytes().iter().skip(1) {
             match *ch {
-                b'L' => { p += 1; }
+                b'L' => {
+                    p += 1;
+                }
                 b'R' => {
                     fde_encoding = *d.get(p).ok_or("eh_frame CIE R encoding truncated")?;
                     p += 1;
@@ -134,14 +178,20 @@ fn parse_cie(d: &[u8], mut p: usize, rec_end: usize) -> Result<Cie, String> {
             }
         }
     }
-    Ok(Cie { fde_encoding, has_z })
+    Ok(Cie {
+        fde_encoding,
+        has_z,
+    })
 }
 
 pub fn parse_fdes(elf: &Elf32) -> Result<Vec<Fde>, String> {
     let sec = elf.section(".eh_frame").ok_or("no .eh_frame section")?;
     let start = sec.addr as usize;
     let end = start + sec.size as usize;
-    let d = elf.image.get(start..end).ok_or(".eh_frame outside loaded image")?;
+    let d = elf
+        .image
+        .get(start..end)
+        .ok_or(".eh_frame outside loaded image")?;
     let vaddr = sec.addr as u64;
 
     let mut cies: BTreeMap<usize, Cie> = BTreeMap::new();
@@ -151,13 +201,17 @@ pub fn parse_fdes(elf: &Elf32) -> Result<Vec<Fde>, String> {
         let rec_start = p;
         let mut len = rd_u32(d, p)? as u64;
         p += 4;
-        if len == 0 { break; }
+        if len == 0 {
+            break;
+        }
         if len == 0xffff_ffff {
             len = rd_u64(d, p)?;
             p += 8;
         }
         let rec_end = (p as u64 + len) as usize;
-        if rec_end > d.len() || rec_end < p { return Err(format!("eh_frame bad record end at {rec_start:#x}")); }
+        if rec_end > d.len() || rec_end < p {
+            return Err(format!("eh_frame bad record end at {rec_start:#x}"));
+        }
         let id_pos = p;
         let id = rd_u32(d, p)?;
         p += 4;
@@ -166,8 +220,12 @@ pub fn parse_fdes(elf: &Elf32) -> Result<Vec<Fde>, String> {
             cies.insert(rec_start, cie);
             p = rec_end;
         } else {
-            let cie_off = id_pos.checked_sub(id as usize).ok_or("eh_frame FDE bad CIE pointer")?;
-            let cie = *cies.get(&cie_off).ok_or_else(|| format!("eh_frame FDE missing CIE at {cie_off:#x}"))?;
+            let cie_off = id_pos
+                .checked_sub(id as usize)
+                .ok_or("eh_frame FDE bad CIE pointer")?;
+            let cie = *cies
+                .get(&cie_off)
+                .ok_or_else(|| format!("eh_frame FDE missing CIE at {cie_off:#x}"))?;
             let field_addr = vaddr + p as u64;
             let pc_begin = read_encoded(d, &mut p, cie.fde_encoding, field_addr)?;
             let range_start = p;

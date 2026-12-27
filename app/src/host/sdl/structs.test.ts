@@ -31,8 +31,8 @@ import {
   writeAudioSpec,
   writeDisplayMode,
   writeRect,
-} from "./structs"
-import { decodeBmp, SYSTEM_CURSOR_CSS } from "./image"
+} from "./structs.ts"
+import { decodeBmp, SYSTEM_CURSOR_CSS } from "./image.ts"
 
 describe("SDL2 2.32.10 i386 struct layouts", () => {
   it("pins sizes", () => {

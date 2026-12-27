@@ -1,12 +1,12 @@
-import type { SdlHostCallbacks } from "./callbacks"
-import type { WasmMemory } from "./memory"
-import type { SdlSharedState } from "./sab"
+import type { SdlHostCallbacks } from "./callbacks.ts"
+import type { WasmMemory } from "./memory.ts"
+import type { SdlSharedState } from "./sab.ts"
 import {
   SDL_INPUT_FLAGS,
   SDL_INPUT_FLAG_CURSOR_VISIBLE,
   SDL_INPUT_FLAG_RELATIVE_MOUSE,
   SDL_INPUT_MOD,
-} from "./sab"
+} from "./sab.ts"
 
 export class SdlInput {
   private readonly memory: WasmMemory

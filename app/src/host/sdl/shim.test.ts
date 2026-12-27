@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest"
-import { SdlShim } from "./shim"
-import { SDL_SYMBOLS, sdlSupportOf } from "./symbols"
-import { WasmMemory, createBumpAllocator } from "./memory"
-import { SdlSharedState, createSdlSharedBuffer } from "./sab"
+import { SdlShim } from "./shim.ts"
+import { SDL_SYMBOLS, sdlSupportOf } from "./symbols.ts"
+import { WasmMemory, createBumpAllocator } from "./memory.ts"
+import { SdlSharedState, createSdlSharedBuffer } from "./sab.ts"
 import {
   SDL_AUDIO_SPEC_BYTES,
   SDL_DISPLAY_MODE_BYTES,
@@ -13,7 +13,7 @@ import {
   readAudioSpec,
   readDisplayMode,
   writeAudioSpec,
-} from "./structs"
+} from "./structs.ts"
 
 const num = (value: number | void): number => (typeof value === "number" ? value : 0)
 

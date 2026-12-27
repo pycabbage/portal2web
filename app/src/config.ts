@@ -6,6 +6,10 @@ declare global {
   }
 }
 
+export function resolveAutorunEnabled(): boolean {
+  return new URLSearchParams(window.location.search).get("autorun") === "1"
+}
+
 export function resolveAssetBaseUrl(): string {
   const queryValue = new URLSearchParams(window.location.search).get("assetBaseUrl")
   const env = import.meta.env

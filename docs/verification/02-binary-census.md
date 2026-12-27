@@ -3,7 +3,7 @@
 - 検証日: 2026-12-27
 - 対象: `vendor/depots/661/27196539` (Linux ELF), `vendor/depots/623/27196539` (macOS Mach-O), `vendor/Portal 2` (Win32 PE)。ベンダー配下は読取専用。
 - 方法: `readelf -W -h -S -l -d -s -r -V` / `objdump -d` / `nm -D` / `strings -a`、Python 3 + capstone 5.0.7（命令分類） / pefile（PE） / 自前 Mach-O パーサ。一時スクリプトは `/tmp/opencode`。grep は使わず `rg` を使用。
-- 付随データ（全シンボル一覧・全数値の機械可読版）: `docs/verification/02-binary-census-elf-modules.tsv`, `02-binary-census-abi-{elf,pe,macho}.tsv`, `02-binary-census-isa.tsv`。
+- 付随データ（全シンボル一覧・全数値の機械可読版）: `dist/verify/02-binary-census-elf-modules.tsv`, `02-binary-census-abi-{elf,pe,macho}.tsv`, `02-binary-census-isa.tsv`。
 
 ## 0. 結論（要旨）
 

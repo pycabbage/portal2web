@@ -1,0 +1,8 @@
+name = "difftest_libtier0"
+kind = "diff_generic"
+elf = "vendor/depots/661/27196539/bin/linux32/libtier0.so"
+num_funcs = 32
+cases = 6
+seed = 1
+max_try = 160
+min_functions = 24

@@ -1,0 +1,50 @@
+name = "diff_atomics_tls"
+kind = "diff_atomics_tls"
+cases = 8
+seed = 20261227
+min_cases = 700
+tls_fixture = "lifter/verify/fixtures/tls_fixture.c"
+real_elf = "vendor/depots/661/27196539/bin/linux32/libtier0.so"
+
+[generate]
+widths = [1, 2, 4]
+binary = ["add", "or", "and", "sub", "xor", "adc", "sbb"]
+unary = ["inc", "dec", "neg", "not"]
+bit_widths = [2, 4]
+bit_ops = ["bts", "btr", "btc"]
+high_byte = true
+immediates = true
+
+[[generate.unaligned]]
+name = "a_u_add16"
+insn = "lock addw %bx, t16+1"
+[[generate.unaligned]]
+name = "a_u_add32"
+insn = "lock addl %ebx, t32+1"
+[[generate.unaligned]]
+name = "a_u_cmpxchg32"
+insn = "lock cmpxchgl %ebx, t32+1"
+[[generate.unaligned]]
+name = "a_u_xadd32"
+insn = "lock xaddl %ebx, t32+1"
+[[generate.unaligned]]
+name = "a_u_adc32"
+insn = "lock adcl %ebx, t32+1"
+[[generate.unaligned]]
+name = "a_u_bts32"
+insn = "lock btsl $7, t32+1"
+[[generate.unaligned]]
+name = "a_u_cmpxchg8b"
+insn = "lock cmpxchg8b t64+1"
+[[generate.unaligned]]
+name = "a_u_inc32"
+insn = "lock incl t32+1"
+[[generate.fences]]
+name = "a_mfence"
+insn = "mfence"
+[[generate.fences]]
+name = "a_lfence"
+insn = "lfence"
+[[generate.fences]]
+name = "a_sfence"
+insn = "sfence"

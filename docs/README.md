@@ -24,9 +24,15 @@ Portal 2 → ブラウザ(WebAssembly + WebGPU)移植プロジェクトの設計
 | `08-vendor-demo-steam-api.md` | vendor/demo の steam_api DLL 素性(gbe_fork 2026-05-19)と活用評価 |
 | `09-sdl2-usage-and-web-implementations.md` | SDL2 利用実態(音声専用でない)・83シンボル分類・Web実装調査 |
 | `10-threading-analysis.md` | Portal 2 のスレッド実態調査(ハイブリッド構成)と Web Worker 方針 |
+| `11-mt-design-verification.md` | マルチスレッド設計の要検証: TLS 実測(全30モジュール・GD のみ)・lock 9,391 内訳・mode2 main スレッド経路 |
+| `12-browser-wasm-threads-spike.md` | 実ブラウザ検証(Chrome 148): SAB/shared Memory/Worker WebGPU/OffscreenCanvas/AudioWorklet |
+| `13-runtime-threads-browser-smoke.md` (+ results JSON, `dist/verify/13-sync-time-tls-imports.tsv`) | CP1 runtime-threads のブラウザ smoke(Chrome 148 / Worker プール P=2-4 / 共有 Memory・Module / Atomics.wait/notify)・main thread wait ガード・Source 39 .so の同期/時間/TLS UND 71 シンボル対応表(未解決 0)・pthread_attr_t 実装検証・Firefox Nightly 139/140 差分・5 分超 soak |
+| `14-cp2-loader-verification.md` (+ `dist/verify/14-cp2-real-browser-results.json`, `dist/verify/14-cp2-stub-xref-summary.json`) | CP2 ローダー検証: 実 libtier0 lifted wasm(HostImageOnce / passive-once / pthread_self / TLS)の Node/ブラウザ boot・COOP/COEP・Worker プール P=2・unresolved=0、libmimalloc 非空 `.tdata` の GD TLS 2 Worker 分離、全 39 .so の stdio/fs/dl 静的 xref と最小 host shim、Cloudflare preview 検証 |
+| `15-render-worker-separation.md` | CP3 前半: Render Worker の OffscreenCanvas/WebGPU 所有分離、SAB GPU command ring(head/tail/sequence キャッシュライン分離、固定長記述子、handle 表、async map/readback 完了 futex)、SAB ビュー直渡し検出と Firefox copy fallback、Chrome 148 描画/色/リサイズ/2D fallback と Firefox Nightly 139 の検証 |
+| `17-cp3-d3d9-matq-verification.md` | CP3 後半(fixture 範囲): D3D9 external trampoline、lifted D3D9 frame / MatQueue-like pthread fixture、共有 D3D9 SAB 状態・producer lock/shared arena、Worker プール D3D9Shim + `p2w_invoke`、`?autorun=1` 実 app 経路。Chrome 148 headless WebGPU で CLEAR 青/緑の表示と console error 0 を確認 |
 
 ### 詳細設計(`docs/design/`)
 | ファイル | 内容 |
 |---|---|
 | [`design/10-sdl2-steam-shim-abi.md`](design/10-sdl2-steam-shim-abi.md) | SDL2 83シンボル/Steam 25シンボル+vtable の i386 ABI仕様・SABレイアウト・ゼロコピー設計 |
-| [`design/11-multithreaded-runtime.md`](design/11-multithreaded-runtime.md) | v1 マルチスレッド実行詳細設計(Worker トポロジ、GPU 所有制約、wasm threads/TLS/futex、lifter atomic 要件、性能指標、CP/Gate) |
+| [`design/11-multithreaded-runtime.md`](design/11-multithreaded-runtime.md) | v1 マルチスレッド実行詳細設計(Worker トポロジ、GPU 所有制約、wasm threads/TLS/futex、lifter atomic 要件、性能指標、CP/Gate)。CP3 前半(Render Worker 分離 / SAB GPU command ring 基盤)は V15、CP3 後半の D3D9/MatQueue fixture 範囲は V17 で実装・検証済み |

@@ -1,5 +1,5 @@
-import { decodeUtf8, encodeUtf8 } from "./memory"
-import { SDL_EVENT_BYTES, SDL_JOYSTICK_GUID_BYTES } from "./structs"
+import { decodeUtf8, encodeUtf8 } from "./memory.ts"
+import { SDL_EVENT_BYTES, SDL_JOYSTICK_GUID_BYTES } from "./structs.ts"
 
 export const SDL_SAB_MAGIC = 0x53_44_4c_32
 export const SDL_SAB_VERSION = 1

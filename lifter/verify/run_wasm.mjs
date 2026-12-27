@@ -4,11 +4,54 @@ const [wasmPath, casesPath, outPath, ...rest] = process.argv.slice(2);
 const bytes = fs.readFileSync(wasmPath);
 const mod = new WebAssembly.Module(bytes);
 const importDescs = WebAssembly.Module.imports(mod);
-const state = { inst: null, importCalls: {}, memLen: 0 };
+const state = { inst: null, importCalls: {}, memLen: 0, memory: null };
+const flags = {};
+for (let i = 0; i < rest.length; i++) {
+  if (rest[i] === '--dump-mem') { flags.dumpPath = rest[i + 1]; flags.dumpLen = Number(rest[i + 2] || 0); i += 2; }
+  else if (rest[i] === '--dump-mem-offset') { flags.dumpOffset = Number(rest[i + 1] || 0); i += 1; }
+  else if (rest[i] === '--shared-memory') flags.shared = true;
+  else if (rest[i] === '--memory-pages') flags.pages = Number(rest[++i]);
+  else if (rest[i] === '--memory-max') flags.max = Number(rest[++i]);
+}
 
 function memViews() {
-  const buf = state.inst.exports.memory.buffer;
+  const buf = (state.memory || state.inst.exports.memory).buffer;
   return { dv: new DataView(buf), u8: new Uint8Array(buf) };
+}
+
+function unalignedStub(op, width, addr, srcLo, srcHi, expLo, expHi) {
+  const { dv } = memViews();
+  const uaddr = addr >>> 0;
+  const read = () => width === 1 ? BigInt(dv.getUint8(uaddr))
+    : width === 2 ? BigInt(dv.getUint16(uaddr, true))
+    : width === 4 ? BigInt(dv.getUint32(uaddr, true))
+    : dv.getBigUint64(uaddr, true);
+  const write = (v) => {
+    if (width === 1) dv.setUint8(uaddr, Number(v & 0xffn));
+    else if (width === 2) dv.setUint16(uaddr, Number(v & 0xffffn), true);
+    else if (width === 4) dv.setUint32(uaddr, Number(v & 0xffffffffn), true);
+    else dv.setBigUint64(uaddr, v & 0xffffffffffffffffn, true);
+  };
+  const bits = BigInt(width * 8);
+  const mask = (1n << bits) - 1n;
+  const src = (BigInt(srcLo >>> 0) | (BigInt(srcHi >>> 0) << 32n)) & mask;
+  const exp = (BigInt(expLo >>> 0) | (BigInt(expHi >>> 0) << 32n)) & mask;
+  const old = read();
+  if (op === 8) return old;
+  if (op === 7) {
+    if ((old & mask) === (exp & mask)) write(src);
+    return old;
+  }
+  const a = old & mask;
+  let nv = 0n;
+  if (op === 1) nv = a + src;
+  else if (op === 2) nv = a | src;
+  else if (op === 3) nv = a & src;
+  else if (op === 4) nv = a - src;
+  else if (op === 5) nv = a ^ src;
+  else if (op === 6) nv = src;
+  write(nv & mask);
+  return a;
 }
 function readArgs(esp, n) {
   const { dv } = memViews();
@@ -86,19 +129,30 @@ function hostStub(name) {
 }
 
 const env = {};
+let sharedMem = null;
 for (const d of importDescs) {
-  if (!(d.name in env)) env[d.name] = hostStub(d.name);
+  if (d.kind === 'memory') {
+    const pages = flags.pages || 256;
+    const max = flags.max || Math.max(pages, 1024);
+    sharedMem = new WebAssembly.Memory({ initial: pages, maximum: max, shared: true });
+    state.memory = sharedMem;
+    env[d.name] = sharedMem;
+  } else if (d.kind === 'function') {
+    if (d.name === '__atomic_unaligned_rmw') env[d.name] = unalignedStub;
+    else if (!(d.name in env)) env[d.name] = hostStub(d.name);
+  }
 }
 const inst = new WebAssembly.Instance(mod, { env });
 state.inst = inst;
 const ex = inst.exports;
-const mem = new Uint8Array(ex.memory.buffer);
+const mem = new Uint8Array((sharedMem || ex.memory).buffer);
 const initial = mem.slice();
 state.memLen = initial.length;
 
-if (rest[0] === '--dump-mem') {
-  const len = Number(rest[2] || initial.length);
-  fs.writeFileSync(rest[1], Buffer.from(initial.slice(0, len)));
+if (flags.dumpPath) {
+  const off = flags.dumpOffset || 0;
+  const len = flags.dumpLen || (initial.length - off);
+  fs.writeFileSync(flags.dumpPath, Buffer.from(initial.slice(off, off + len)));
 }
 
 const input = JSON.parse(fs.readFileSync(casesPath, 'utf8'));
@@ -130,11 +184,13 @@ function readXmm() {
 const results = [];
 for (const c of cases) {
   mem.set(initial);
-  const dv = new DataView(ex.memory.buffer);
+  const dv = new DataView((sharedMem || ex.memory).buffer);
   for (let i = 0; i < 7; i++) ex[regNames[i]].value = (c.regs && c.regs[i] !== undefined ? c.regs[i] : 0) | 0;
   ex.esp.value = c.esp | 0;
   const ef = c.eflags >>> 0;
   for (const [n, b] of flagBits) ex[n].value = (ef >>> b) & 1;
+  if ('gs_base' in ex) ex.gs_base.value = (c.gs_base !== undefined ? c.gs_base : 0) | 0;
+  if ('fs_base' in ex) ex.fs_base.value = (c.fs_base !== undefined ? c.fs_base : 0) | 0;
   resetXmm(c.xmm);
   for (const [addr, words] of (c.patches || [])) {
     for (let k = 0; k < words.length; k++) dv.setUint32((addr + 4 * k) >>> 0, words[k] >>> 0, true);

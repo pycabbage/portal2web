@@ -1,0 +1,12 @@
+name = "invoke_addr"
+kind = "invoke_addr"
+fixture = "lifter/verify/fixtures/invoke_addr.s"
+load_base = 0x100000
+entry_esp = 0x3e0000
+ret_sentinel = 0x12345678
+root_arg = 0x100
+host_arg = 0x40
+reentrant_arg = 0x55
+unknown_addr = 0xdeadbeef
+stub_arg_based = 0x77
+stub_arg_unbased = 0x88

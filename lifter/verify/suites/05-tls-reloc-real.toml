@@ -1,0 +1,21 @@
+name = "tls_reloc_real"
+kind = "tls_reloc_real"
+root = "vendor/depots/661/27196539"
+module_id = 7
+tp_offset = -16
+symbol_module = 3
+symbol_offset = 8
+thread_symbol = "g_nThreadID"
+expected_dtpmod32 = 51
+expected_dtpoff32 = 5
+
+[constants]
+R_386_TLS_TPOFF = 14
+R_386_TLS_IE = 15
+R_386_TLS_GOTIE = 16
+R_386_TLS_LE = 17
+R_386_TLS_GD = 18
+R_386_TLS_LDM = 19
+R_386_TLS_DTPMOD32 = 35
+R_386_TLS_DTPOFF32 = 36
+R_386_TLS_TPOFF32 = 37

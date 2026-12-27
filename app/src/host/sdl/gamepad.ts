@@ -1,7 +1,7 @@
-import type { SdlHostCallbacks } from "./callbacks"
-import type { HostAllocator, WasmMemory } from "./memory"
-import type { SdlGamepadSnapshot, SdlSharedState } from "./sab"
-import { SDL_SAB_GAMEPAD_MAX } from "./sab"
+import type { SdlHostCallbacks } from "./callbacks.ts"
+import type { HostAllocator, WasmMemory } from "./memory.ts"
+import type { SdlGamepadSnapshot, SdlSharedState } from "./sab.ts"
+import { SDL_SAB_GAMEPAD_MAX } from "./sab.ts"
 
 const ZERO_GUID = new Uint8Array(16)
 

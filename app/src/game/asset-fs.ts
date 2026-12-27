@@ -134,6 +134,33 @@ export class WorkerAssetFS {
     return this.readInto(entry, "wasm", wasmId, offset, dest, 0, dest.byteLength)
   }
 
+  memoryImageSize(wasmId: string): number {
+    const entry = this.index.wasmById.get(wasmId)
+    if (!entry) {
+      throw new AssetFSError(`wasm module not found: ${wasmId}`, READ_ERROR_UNKNOWN_PATH)
+    }
+    if (!entry.memoryImage) {
+      throw new AssetFSError(`wasm ${wasmId} has no memoryImage`, READ_ERROR_UNKNOWN_PATH)
+    }
+    return entry.memoryImage.size
+  }
+
+  readMemoryImageSync(wasmId: string, offset = 0, length?: number): Uint8Array {
+    const entry = this.index.wasmById.get(wasmId)
+    if (!entry) {
+      throw new AssetFSError(`wasm module not found: ${wasmId}`, READ_ERROR_UNKNOWN_PATH)
+    }
+    const image = entry.memoryImage
+    if (!image) {
+      throw new AssetFSError(`wasm ${wasmId} has no memoryImage`, READ_ERROR_UNKNOWN_PATH)
+    }
+    const dest = new Uint8Array(this.clampLength(image.size, offset, length))
+    if (dest.byteLength === 0) {
+      return dest
+    }
+    return this.readInto(image, "memoryImage", image.sha256, offset, dest, 0, dest.byteLength)
+  }
+
   readFileInto(
     logicalPath: string,
     offset: number,
@@ -182,7 +209,7 @@ export class WorkerAssetFS {
 
   private readInto(
     entry: { readonly sha256: string; readonly size: number },
-    kind: "asset" | "wasm",
+    kind: "asset" | "wasm" | "memoryImage",
     id: string,
     offset: number,
     destination: Uint8Array,

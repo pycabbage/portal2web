@@ -1,17 +1,17 @@
-import type { SdlCursorDescriptor, SdlHostCallbacks } from "./callbacks"
-import type { DecodedSurface } from "./image"
-import type { WasmMemory } from "./memory"
-import type { SdlDisplayMode, SdlRect } from "./structs"
+import type { SdlCursorDescriptor, SdlHostCallbacks } from "./callbacks.ts"
+import type { DecodedSurface } from "./image.ts"
+import type { WasmMemory } from "./memory.ts"
+import type { SdlDisplayMode, SdlRect } from "./structs.ts"
 import {
   readDisplayMode,
   writeDisplayMode,
   writeRect,
   SDL_PIXELFORMAT_RGB888,
   SDL_EVENT_WINDOW_ID_OFFSET,
-} from "./structs"
-import type { SdlSharedState } from "./sab"
-import { SYSTEM_CURSOR_CSS } from "./image"
-import type { SdlSurfaces } from "./surface"
+} from "./structs.ts"
+import type { SdlSharedState } from "./sab.ts"
+import { SYSTEM_CURSOR_CSS } from "./image.ts"
+import type { SdlSurfaces } from "./surface.ts"
 
 export const SDL_WINDOW_FULLSCREEN = 0x00_00_00_01
 export const SDL_WINDOW_OPENGL = 0x00_00_00_02

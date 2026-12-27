@@ -2,6 +2,13 @@
 
 ステータス: 確定事項(ユーザ指示に基づく)。関連: DR-004, DR-007, DR-008, `02-roadmap.md`, `verification/05`, `verification/07`。
 
+## 0. ビルド責務の分離(2026-12-27 追加)
+
+- **app/ は Cloudflare Workers Build でビルドする**。Workers Build は app/ の Vite/TypeScript ビルドのみを実行し、Rust/Zig/clang ツールチェーンや vendor/・ゲームバイナリ生成を必要としない。
+- **ゲームバイナリ(lifter / runtime-threads)・シェーダ変換(graphics/)・アセット ETL は app/ の外の独立ビルド**として実装し、任意の作業ディレクトリから実行できるようにする(スクリプトは自身の位置からルートを解決し、入出力は引数や `OUT_DIR` / `--out` / `--memory-image-out` 等で指定可能)。app/src や app/public へ直接書き込まない。
+- ビルド成果物の出力先は指定ディレクトリ(例: リポジトリ直下の `dist/`、既定の `runtime/threads/build/`)。これらは .gitignore 対象で、app へは R2 + manifest 経由でのみ渡す。**manifest.json はリポジトリに置かない**(常にビルドパイプラインが生成し、R2 の `ASSET_BASE_URL` 配下から配信する)。
+- テスト用の lifted wasm / memory image fixture は `dist/fixtures/`(gitignore 対象)へ `lifter/verify/build_fixtures.sh` で生成する(`OUT_DIR` で任意の場所へ出力可、スクリプトは任意の cwd から実行可)。`app/` 配下には生成バイナリを置かない。`runtime/threads/build/` や fixture が無い環境では該当の app テストはスキップされる(`P2W_RUNTIME_THREADS_WASM` / `P2W_LIFTED_FIXTURES` でパス上書き可)。
+
 ## 1. 責務境界(3者分離)
 
 - **lifter**: 全実行コードを wasm に lift し、**app/ が読み込み可能な形式で指定ディレクトリ(既定: `dist/`)へ出力**する。R2 へのアップロードは**関与しない**。出力仕様(contract)は §6。
@@ -75,6 +82,15 @@
   }
   ```
   出力ディレクトリは `dist/manifest.json` + `dist/wasm/...` + `dist/assets/...`。`priority` は `"critical"`(起動必要)または `"background"`。`logicalPath` は asset root 相対の forward-slash パス(先頭 `/` なし、`.`/`..` 不可、大文字小文字は一意)。`key` は `ASSET_BASE_URL` 配下の R2 キー。lifter 出力側は今後この v1 に合わせる(必要なら schemaVersion を上げて進化)。
+- **CP2 で追加した後方互換の任意フィールド**(旧 manifest はそのまま有効。設計 11 §2.1/§3.2/§5.1):
+  - `wasm[].role?: "runtime" | "lifted"` — `"runtime"` は runtime-threads.wasm(省略時は id `runtime-threads` を runtime とみなす)。
+  - `wasm[].initialPages?: number` / `wasm[].maxPages?: number` — 共有 `WebAssembly.Memory` の初期/最大ページ数(1..65536、`initialPages <= maxPages`)。起動時に単一 Memory を確保し、v1 はゲーム中の `memory.grow` を行わない。
+  - `wasm[].dataInit?: "active" | "host-image-once" | "passive-once"` — 省略時 `"active"`(非 shared の旧経路)。shared メモリでは `host-image-once`(host が一度だけ初期イメージを書く)または `passive-once`(`__init_memory_once` の atomic CAS で 1 回だけ初期化)。
+  - `wasm[].initFlagAddr?: number` — `passive-once` 用の 4 バイト境界 init フラグ番地(必須・4 の倍数)。
+  - `wasm[].memoryImage?: { key, size, sha256, priority, offset? }` — `host-image-once` の初期イメージ。AssetFS 同期 read で取得し SHA-256/サイズ検証後に `offset`(既定 0)へ一度だけ書き込む。manifest index では通常オブジェクトとして扱い OPFS/ダウンロード対象に含める。
+  - `wasm[].entryExport? / ctorsExport? / memoryInitExport?` — 起動時のエントリ/ctor/once 初期化 export 名(既定 `run` / 検出なし / `__init_memory_once`)。
+  - `wasm[].tls?: { moduleId, tpOffset, tdata?, tdataSize?, tbssSize?, align? }` — lifter の `meta.tls` をそのまま表現する固定 TLS レイアウト。`moduleId` は 0 からの連番(runtime-threads の `tls_tpoff[moduleId]` に対応)、`tpOffset` は i386 variant-II の負の TPOFF、`tdata` は小文字 hex 文字列。boot 時に manifest から TLS module 列を構築し、`tdataSize`/`tbssSize`/`align` から再計算した TPOFF が `tpOffset` と一致しない場合は起動を拒否する。
+  - 例: `"wasm": [{ "id": "engine", "role": "lifted", "key": "wasm/engine.wasm", "size": 10485760, "sha256": "<64-hex>", "priority": "critical", "abi": "wasm32-unknown-unknown", "initialPages": 8192, "maxPages": 32768, "dataInit": "passive-once", "initFlagAddr": 81984 }]`。
 - app は manifest を読み、R2 ドメイン(`https://<designated-domain>/`、ビルド時 `ASSET_BASE_URL` または実行時 `?assetBaseUrl=`)からファイルを取得する。lifter はアップロードせず、ディレクトリを出力するだけ。
 - 起動クリティカル集合(`priority: "critical"`)と背景集合(`priority: "background"`)の区別を manifest に含み、§2 の起動シーケンスを可能にする。
 
@@ -91,11 +107,12 @@
 
 実装場所: `app/src/`。変更範囲は app/ + docs のみ。
 
-### 構成(2 Worker + SAB 制御)
+### 構成(Render Worker + Game Worker + Asset Worker + SAB 制御、CP3 前半 V15 反映)
 
-- **Main thread** (`App.tsx`, React+Tailwind): デバッグオーバーレイ(ダウンロード進捗/性能)と制御メッセージのみ。`<canvas>` を `transferControlToOffscreen()` で Game Worker へ移譲し、ピクセルを一切扱わない。
+- **Main thread** (`App.tsx`, React+Tailwind): デバッグオーバーレイ(ダウンロード進捗/性能)と制御メッセージのみ。`<canvas>` を `transferControlToOffscreen()` で **Render Worker** へ transfer し、ピクセルを一切扱わない。GPU command ring SAB を Render Worker と Game Worker に共有し、Game Worker が wasm boot 後に得た shared `WebAssembly.Memory` は制御メッセージとして Render Worker へ中継する。
+- **Render Worker** (`render/render-worker.ts`, `render/render-executor.ts`): OffscreenCanvas + `GPUCanvasContext`/`GPUDevice`/`GPUQueue` を単独所有。SAB GPU command ring(`shared/gpu-command.ts`)を acquire/release で消費し、GPU リソースを `Map<handle, GPUBuffer|GPUTexture>` に閉じて `writeBuffer/writeTexture`(SAB ビュー直渡しまたは copy fallback)、`draw`、`present`、`resize`、`mapAsync`/`onSubmittedWorkDone` の SAB 完了通知を実行する。WebGPU 不可時は Render Worker 内の 2D executor に fallback する。
 - **Asset Worker** (`asset/asset-worker.ts`): manifest fetch/検証、Effect-TS ベースの優先度付きダウンロード管理(`asset/download-manager.ts`)、OPFS キャッシュ(`asset/opfs-cache.ts`, `FileSystemSyncAccessHandle` で書き込み/読み出し)、同期 read の SAB 応答。
-- **Game Worker** (`game/game-worker.ts`): OffscreenCanvas と WebGPU/2D コンテキストを Worker 内生成(`game/renderer.ts` 雛形)。`game/asset-fs.ts` の同期 read API は SAB のスロットを `Atomics.wait` で待機し、Asset Worker に OPFS 読み出しと on-demand 優先 fetch を依頼する。
+- **Game Worker** (`game/game-worker.ts`): canvas を持たず、`game/renderer.ts` の Recorder で GPU command ring に固定長記述子(`CLEAR`/`RESIZE`/`CREATE_BUFFER`/`WRITE_BUFFER`/`DRAW`/`PRESENT` 等)を記録する。`game/asset-fs.ts` の同期 read API は SAB のスロットを `Atomics.wait` で待機し、Asset Worker に OPFS 読み出しと on-demand 優先 fetch を依頼する。CP2 で manifest ベースの wasm boot(`runtime/wasm-boot.ts` / `wasm-loader.ts` / `wasm-imports.ts`)を組み込み、Game Worker(= wasm thread 0)内で RuntimeHost と Worker プールを起動する(CP2 経路は V15 でも維持)。
 - **SAB control block** (`shared/protocol.ts`): boot 状態、64 個のリクエストスロット、1 MiB の読み出し転送領域。on-demand read はダウンロードキューの先頭へ割り込み、実行中 background/boot タスクを中断(Range 再開のため進捗保持)して優先 fetch する。
 
 ### 起動シーケンス
@@ -106,10 +123,21 @@
 4. ゲームからの read は `onDemand` 優先度。critical 取得中でも on-demand が preempt する。
 5. 小容量/大容量とも HTTP Range + チャンク書き込みで再開可能。完了時に SHA-256 を検証し、検証済み meta を OPFS に保存。整合性不一致は破棄して再取得。
 
+### CP2 実装メモ(2026-12-27)
+
+- **ローダー/Module 共有**: `runtime/wasm-loader.ts` が AssetFS の SAB 同期 read で wasm/memoryImage を取得し、size と SHA-256 を検証して `WebAssembly.compile` / `compileStreaming` で 1 回だけコンパイル、`WebAssembly.Module` を Game Worker + Worker プールへ `postMessage` 共有する(ローダー内キャッシュで重複コンパイルなし)。`runtime/shared-memory-layout.ts` は manifest の `initialPages`/`maxPages`/`staticImageBytes` を反映し、static image / image / TLS / 制御 / スタック / ヒープ / host heap の領域衝突を検出する。単一の shared `WebAssembly.Memory` を boot 時に確保し、v1 は起動時の grow 0 を前提とする。
+- **起動順序**: `runtime/wasm-boot.ts` が Memory 生成 → HostImageOnce 書き込み(検証済みイメージを一度だけ) → Module compile(1 回) → 未解決 import の起動時検証 → Game Worker + Worker プール instantiate → `__init_memory_once` / ctors を 1 回 → ゲーム実行開始、の順で実行する。空 manifest でもローダーをスキップして通常起動できる。
+- **importObject 結線**: `runtime/wasm-imports.ts` が lifted wasm の `env.<symbol>(esp)->eax` import を Module ごとに table 化して解決する。優先順は runtime-threads.wasm の export → 追加ホスト shim(例: `clock_gettime`(`CLOCK_MONOTONIC=1` 対応)、`pthread_attr_*` など) → SDL/Steam shim(cdecl 引数デコード付き、共有 wasm Memory のビューを渡す) → 明示ホスト関数。未解決 import は起動時に一覧付き `UnresolvedWasmImportsError` で失敗し、`unresolvedPolicy: "stub"` の場合は呼び出し時に記録して trap する。
+- **ブラウザ main thread 制約(V13 反映)**: DOM main thread では JS `Atomics.wait` だけでなく wasm `memory.atomic.wait32` も trap するため、RuntimeHost/Worker プールは dedicated Worker(Game Worker)内で実行し、main thread では待機 API を呼ばない(`RuntimeHost` は browser main thread 上の blocking 呼び出しを明確なエラーで拒否し、`allowMainThreadAtomicWait` で明示許可可能)。Node の worker_threads テストは従来どおり動作する。
+- **テスト**: `runtime/cp2-loader.test.ts` が合成 wasm(shared memory import + env import 呼び出し + init フラグ)で manifest 検証 → AssetFS 読み出し → SHA-256 検証 → 1 回 compile → 2 Worker instantiate → importObject 結線 → once 初期化を検証する。`runtime/cp2-real-lifted.test.ts` は実 libtier0.so を lifter CLI(`--shared-memory --data-init host/passive-once --tls-layout --tls-module-id 0 --tls-tp-offset -32`)でリフトした fixture を manifest v1(`tls`/`memoryImage`/`initFlagAddr`)経由で boot し、HostImageOnce / passive-once / TLS 関数呼び出し / pthread_self import 呼び出しを検証する。Cloudflare workerd はテスト実行時の動的 `WebAssembly.compile` を拒否するため、unit test は Node 環境で実行する(`vitest.config.ts`)。
+- **runtime-threads の静的データ位置**: runtime-threads.wasm は `--global-base=0x7F0000`(layout 8 MiB 直下)でリンクし、lifted ELF イメージ(base 0)との静的データ衝突を避ける。lifter の非 0 base 指定は現状 PC 相対/絶対アドレス変換が不完全なため、v1 fixture は base 0 でリフトする。
+- **COOP/COEP**: Cloudflare Worker の fetch ハンドラ(`app/src/worker.ts`)が静的アセットバインディング `ASSETS` のレスポンスに `Cross-Origin-Opener-Policy: same-origin` / `Cross-Origin-Embedder-Policy: require-corp` / `Cross-Origin-Resource-Policy: same-origin` を付与する。`cloudflare.config.ts` で Worker entrypoint と `bindings.assets()` を設定し、dev/preview も同じ Worker 経由で配信される。静的 `_headers` ファイルは使わない。
+
 ### 既知の未実装/今後
 
-- wasm 実行本体(リフト済みモジュールのインスタンス化・importObject 接続)はまだ無く、Game Worker はレンダリング雛形 + AssetFS プローブまで。
+- 実 lifted wasm の成果物はまだ配信 manifest には含まれないが、CP2 ローダーは実 libtier0.so のリフト fixture(manifest v1 の `tls` / `memoryImage` / `initFlagAddr`)を HostImageOnce / passive-once の両経路で起動し、実 lifted 関数(TLS thunk と pthread_self 呼び出し)を実行できることを unit test とブラウザ smoke で確認済み。配信 manifest へ実モジュールを追加する際は lifter の shared memory import + `dataInit` + `meta.tls` をそのまま反映する。
+- lifter の非 0 load base は現状 PC 相対/絶対アドレス変換が不完全なため、lifted イメージは base 0 とし、runtime-threads.wasm の静的データを `0x7F0000` に置いて衝突を回避している(8 MiB を超える巨大イメージを単一モジュールで扱う場合は lifter base 対応または layoutBase 調整が必要)。
 - OPFS の読み出しは 1 リクエスト 1 MiB の SAB 転送(コピー)で、wasm linear memory への直接展開は今後ホスト shim で接続。
 - 遅い HDD のスループット上限/レイテンシ注入(Phase 2)は未実装。
 - `ASSET_BASE_URL` の確定ドメインは未設定(ビルド時 env `ASSET_BASE_URL`、Vite `envPrefix` に追加済み。実行時は `?assetBaseUrl=` でも上書き可)。
-- Cloudflare 側の COOP/COEP ヘッダ設定(crossOriginIsolated + SharedArrayBuffer 必須)はインフラ設定待ち。ローカル Vite dev では crossOriginIsolated を確認のこと。
+- COOP/COEP ヘッダは `app/src/worker.ts` の Worker fetch ハンドラで実装済み。ローカル `cf dev` では `crossOriginIsolated === true` と SharedArrayBuffer 利用可、Render Worker 分離後の WebGPU(Chrome `upload=shared` / Firefox `upload=copy`)と 2D fallback の動作を agent-browser で確認済み(V15)。本番配信も同じ Worker がヘッダを付与する(実ドメインへの deploy は未実施。V14 §8 の preview deploy は不正デプロイとしてユーザにより削除済み。以降の Cloudflare deploy は一切実行しない(ユーザーはデプロイ許可を行わない方針))。

@@ -1,0 +1,7 @@
+name = "cp2_large_image"
+kind = "cp2_large_image"
+fixture = "lifter/verify/fixtures/cp2_big.s"
+load_base = 0x01000000
+pages = 1024
+max_pages = 2048
+runtime_wasm = "runtime/threads/build/runtime-threads.wasm"

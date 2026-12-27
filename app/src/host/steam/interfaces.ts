@@ -1,5 +1,5 @@
-import type { HostAllocator, WasmMemory } from "../sdl/memory"
-import type { SteamLocalStore } from "./store"
+import type { HostAllocator, WasmMemory } from "../sdl/memory.ts"
+import type { SteamLocalStore } from "./store.ts"
 
 export const STEAM_SAFE_METHOD_SLOTS = 64
 

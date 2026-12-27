@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react"
+import { createGpuCommandBuffer } from "./shared/gpu-command"
 import { createSharedControlBuffer } from "./shared/protocol"
 import { createSdlSharedBuffer } from "./host/sdl/sab"
 import type {
@@ -7,8 +8,9 @@ import type {
   GameState,
   GameWorkerToMainMessage,
   PerfStats,
+  RenderWorkerToMainMessage,
 } from "./shared/protocol"
-import { resolveAssetBaseUrl } from "./config"
+import { resolveAssetBaseUrl, resolveAutorunEnabled } from "./config"
 
 interface ProbeResult {
   readonly logicalPath: string
@@ -64,6 +66,13 @@ function App() {
   const gameWorkerRef = useRef<Worker | null>(null)
   const [stats, setStats] = useState<DownloadStats | null>(null)
   const [perf, setPerf] = useState<PerfStats | null>(null)
+  const [renderInfo, setRenderInfo] = useState<{
+    state: GameState
+    backend?: PerfStats["backend"]
+    deviceLabel?: string | null
+    uploadMode?: "shared" | "copy" | "n/a"
+    message?: string
+  } | null>(null)
   const [gameState, setGameState] = useState<{ state: GameState; message?: string }>({
     state: "booting",
   })
@@ -85,11 +94,16 @@ function App() {
     const assetBaseUrl = resolveAssetBaseUrl()
     const control = createSharedControlBuffer()
     const sdlShared = createSdlSharedBuffer()
+    const gpuCommands = createGpuCommandBuffer()
     const channel = new MessageChannel()
 
     const assetWorker = new Worker(new URL("./asset/asset-worker.ts", import.meta.url), {
       type: "module",
       name: "portal2web-asset",
+    })
+    const renderWorker = new Worker(new URL("./render/render-worker.ts", import.meta.url), {
+      type: "module",
+      name: "portal2web-render",
     })
     const gameWorker = new Worker(new URL("./game/game-worker.ts", import.meta.url), {
       type: "module",
@@ -107,10 +121,8 @@ function App() {
     }
     const resizeCanvas = () => {
       const { width, height } = measureCanvas()
-      if (canvas.width !== width || canvas.height !== height) {
-        canvas.width = width
-        canvas.height = height
-      }
+      // The OffscreenCanvas resolution is owned by the Render Worker; main
+      // sends a control message and the Game Worker records a RESIZE command.
       gameWorker.postMessage({ type: "resize", width, height })
     }
     const initialSize = measureCanvas()
@@ -131,12 +143,39 @@ function App() {
       setFatal(message)
       setGameState({ state: "error", message })
     }
+    renderWorker.onmessage = (event: MessageEvent<RenderWorkerToMainMessage>) => {
+      const message = event.data
+      if (message.type === "perf") {
+        setPerf(message.perf)
+      } else if (message.type === "state") {
+        setRenderInfo({
+          state: message.state,
+          backend: message.backend,
+          deviceLabel: message.deviceLabel,
+          uploadMode: message.uploadMode,
+          message: message.message,
+        })
+        if (message.state === "error") {
+          setFatal(message.message ?? "render worker error")
+        }
+      }
+    }
+    renderWorker.onerror = (event) => {
+      const message = event.message || "render worker error"
+      setFatal(message)
+      setRenderInfo({ state: "error", message })
+    }
     gameWorker.onmessage = (event: MessageEvent<GameWorkerToMainMessage>) => {
       const message = event.data
       if (message.type === "state") {
         setGameState({ state: message.state, message: message.message })
       } else if (message.type === "perf") {
         setPerf(message.perf)
+      } else if (message.type === "wasmMemory") {
+        // Control-plane forward only: the shared wasm Memory is passed to the
+        // Render Worker for GPU_SPACE_WASM_MEMORY descriptors. Main reads no
+        // pixels.
+        renderWorker.postMessage({ type: "attachMemory", memory: message.memory })
       } else if (message.type === "probeResult") {
         setProbe({
           logicalPath: message.logicalPath,
@@ -154,21 +193,38 @@ function App() {
     }
 
     const offscreen = canvas.transferControlToOffscreen()
-    const initConfig = { assetBaseUrl, maxConcurrency: 3, readTimeoutMs: 600_000 }
+    const initConfig = {
+      assetBaseUrl,
+      maxConcurrency: 3,
+      readTimeoutMs: 600_000,
+      autorun: resolveAutorunEnabled(),
+    }
     assetWorker.postMessage(
       { type: "init", config: initConfig, control, assetPort: channel.port1 },
       [channel.port1]
+    )
+    renderWorker.postMessage(
+      {
+        type: "init",
+        canvas: offscreen,
+        gpuCommands,
+        width: initialSize.width,
+        height: initialSize.height,
+      },
+      [offscreen]
     )
     gameWorker.postMessage(
       {
         type: "init",
         config: initConfig,
-        canvas: offscreen,
         control,
+        gpuCommands,
+        width: initialSize.width,
+        height: initialSize.height,
         sdlShared,
         assetPort: channel.port2,
       },
-      [offscreen, channel.port2]
+      [channel.port2]
     )
 
     resizeCanvas()
@@ -181,8 +237,10 @@ function App() {
       observer.disconnect()
       window.removeEventListener("resize", resizeCanvas)
       assetWorker.postMessage({ type: "destroy" })
+      renderWorker.postMessage({ type: "destroy" })
       gameWorker.postMessage({ type: "destroy" })
       assetWorker.terminate()
+      renderWorker.terminate()
       gameWorker.terminate()
       gameWorkerRef.current = null
       canvas.remove()
@@ -207,7 +265,9 @@ function App() {
             <div className="text-[12px] font-semibold tracking-wide text-slate-100">
               Portal2Web · P0 debug overlay
             </div>
-            <div className="text-slate-500">Game Worker / OPFS slow-HDD / Effect queue</div>
+            <div className="text-slate-500">
+              Render Worker / Game Worker / OPFS slow-HDD / Effect queue
+            </div>
           </div>
           <span
             className={`rounded px-2 py-0.5 text-[10px] uppercase ${
@@ -358,23 +418,33 @@ function App() {
         </section>
 
         <section className="space-y-1 border-t border-slate-800 pt-2">
-          <div className="text-slate-100">Game Worker renderer (no pixels on main)</div>
+          <div className="text-slate-100">
+            Render Worker (OffscreenCanvas owner, no pixels on main)
+          </div>
           {perf ? (
             <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-slate-400">
               <span>backend: {perf.backend}</span>
+              <span>upload: {perf.uploadMode ?? "n/a"}</span>
               <span>fps: {perf.fps}</span>
               <span>frame: {perf.frameMs} ms</span>
               <span>frames: {perf.frames}</span>
               <span>
                 size: {perf.width}×{perf.height}
               </span>
-              <span className="truncate" title={perf.deviceLabel ?? "n/a"}>
+              <span className="col-span-2 truncate" title={perf.deviceLabel ?? "n/a"}>
                 device: {perf.deviceLabel ?? "n/a"}
               </span>
             </div>
           ) : (
-            <div className="text-slate-500">renderer not started (waiting for critical assets)</div>
+            <div className="text-slate-500">
+              {renderInfo?.state === "error"
+                ? `render worker error: ${renderInfo.message ?? "unknown"}`
+                : "render worker initializing…"}
+            </div>
           )}
+          {renderInfo?.state === "error" ? (
+            <div className="break-all text-rose-300">{renderInfo.message}</div>
+          ) : null}
         </section>
 
         <section className="space-y-1 border-t border-slate-800 pt-2">

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
-import { WasmMemory, createBumpAllocator } from "../sdl/memory"
-import { STEAM_SYMBOLS, SteamShim } from "./shim"
-import { MemorySteamBackend, SteamLocalStore } from "./store"
+import { WasmMemory, createBumpAllocator } from "../sdl/memory.ts"
+import { STEAM_SYMBOLS, SteamShim } from "./shim.ts"
+import { MemorySteamBackend, SteamLocalStore } from "./store.ts"
 
 const num = (value: number | void): number => (typeof value === "number" ? value : 0)
 

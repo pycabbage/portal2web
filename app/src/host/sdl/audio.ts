@@ -1,8 +1,8 @@
-import type { SdlHostCallbacks } from "./callbacks"
-import type { HostAllocator, WasmMemory } from "./memory"
-import type { SdlAudioSpec } from "./structs"
-import { readAudioSpec, writeAudioSpec } from "./structs"
-import type { SdlSharedState } from "./sab"
+import type { SdlHostCallbacks } from "./callbacks.ts"
+import type { HostAllocator, WasmMemory } from "./memory.ts"
+import type { SdlAudioSpec } from "./structs.ts"
+import { readAudioSpec, writeAudioSpec } from "./structs.ts"
+import type { SdlSharedState } from "./sab.ts"
 import {
   SDL_AUDIO_CHANNELS,
   SDL_AUDIO_FLAG_PAUSED,
@@ -14,7 +14,7 @@ import {
   SDL_AUDIO_SAMPLE_RATE,
   SDL_AUDIO_UNDERRUNS,
   SDL_AUDIO_WRITE,
-} from "./sab"
+} from "./sab.ts"
 
 export const SDL_AUDIO_S16LSB = 0x80_10
 export const SDL_AUDIO_SCRATCH_BYTES = 16_384

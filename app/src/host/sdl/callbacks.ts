@@ -1,4 +1,4 @@
-import type { DecodedSurface } from "./image"
+import type { DecodedSurface } from "./image.ts"
 
 export interface SdlCursorDescriptor {
   readonly css?: string

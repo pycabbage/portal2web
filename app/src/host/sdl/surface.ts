@@ -1,7 +1,7 @@
-import type { SdlHostCallbacks } from "./callbacks"
-import type { WasmMemory } from "./memory"
-import { decodeBmp } from "./image"
-import type { DecodedSurface } from "./image"
+import type { SdlHostCallbacks } from "./callbacks.ts"
+import type { WasmMemory } from "./memory.ts"
+import { decodeBmp } from "./image.ts"
+import type { DecodedSurface } from "./image.ts"
 
 interface RwOpsEntry {
   readonly path: string

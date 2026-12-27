@@ -24,6 +24,38 @@ const Priority = Schema.Literals(["critical", "background"])
 
 const NonNegativeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
 
+/** Shared-memory data initialization mode for a wasm module (CP2 / design 11 §3.2). */
+export const WasmDataInitSchema = Schema.Literals(["active", "host-image-once", "passive-once"])
+
+const TdataHex = Schema.String.check(Schema.isPattern(/^(?:[0-9a-f]{2})*$/))
+
+/**
+ * Optional fixed per-module TLS layout (lifter meta.tls). moduleId is the
+ * runtime TLS module index (0-based; runtime-threads indexes tls_tpoff[moduleId]).
+ * tdata is a lowercase hex string; tdataSize defaults to tdata bytes / 2.
+ */
+export const TlsModuleSchema = Schema.Struct({
+  moduleId: NonNegativeInt,
+  tpOffset: Schema.Int,
+  tdata: Schema.optionalKey(TdataHex),
+  tdataSize: Schema.optionalKey(NonNegativeInt),
+  tbssSize: Schema.optionalKey(NonNegativeInt),
+  align: Schema.optionalKey(NonNegativeInt),
+})
+
+/**
+ * Optional memory image for DataInitMode::HostImageOnce. The host fetches the
+ * blob through AssetFS, verifies size + SHA-256 and writes it into the single
+ * shared memory once before any Worker instantiates the module.
+ */
+export const WasmMemoryImageSchema = Schema.Struct({
+  key: RelativeKey,
+  size: NonNegativeInt,
+  sha256: Sha256Hex,
+  priority: Priority,
+  offset: Schema.optionalKey(NonNegativeInt),
+})
+
 export const WasmModuleSchema = Schema.Struct({
   id: Schema.NonEmptyString,
   key: RelativeKey,
@@ -32,6 +64,22 @@ export const WasmModuleSchema = Schema.Struct({
   priority: Priority,
   abi: Schema.NonEmptyString,
   imports: Schema.optionalKey(Schema.Array(Schema.String)),
+  /** "runtime" marks runtime-threads.wasm; default is a lifted target module. */
+  role: Schema.optionalKey(Schema.Literals(["runtime", "lifted"])),
+  /** Shared linear memory minimum/maximum pages declared to the lifter. */
+  initialPages: Schema.optionalKey(NonNegativeInt),
+  maxPages: Schema.optionalKey(NonNegativeInt),
+  /** Defaults to "active" when omitted (legacy non-shared manifests). */
+  dataInit: Schema.optionalKey(WasmDataInitSchema),
+  /** Atomic init-flag address for dataInit="passive-once" (4-byte aligned). */
+  initFlagAddr: Schema.optionalKey(NonNegativeInt),
+  /** Fixed TLS module layout for runtime thread-local storage allocation. */
+  tls: Schema.optionalKey(TlsModuleSchema),
+  memoryImage: Schema.optionalKey(WasmMemoryImageSchema),
+  /** Optional boot exports; defaults are run/__init_memory_once/none. */
+  entryExport: Schema.optionalKey(Schema.NonEmptyString),
+  ctorsExport: Schema.optionalKey(Schema.NonEmptyString),
+  memoryInitExport: Schema.optionalKey(Schema.NonEmptyString),
 })
 
 export const AssetEntrySchema = Schema.Struct({
@@ -50,6 +98,8 @@ export const AssetManifestSchema = Schema.Struct({
 })
 
 export type ManifestPriority = "critical" | "background"
+export type WasmDataInitMode = typeof WasmDataInitSchema.Type
+export type WasmTlsModuleEntry = typeof TlsModuleSchema.Type
 export type WasmModuleEntry = typeof WasmModuleSchema.Type
 export type AssetEntry = typeof AssetEntrySchema.Type
 export type AssetManifest = typeof AssetManifestSchema.Type
@@ -71,6 +121,7 @@ export interface ManifestObject {
   readonly priority: ManifestPriority
   readonly logicalPaths: ReadonlyArray<string>
   readonly wasmIds: ReadonlyArray<string>
+  readonly memoryImageIds: ReadonlyArray<string>
 }
 
 export interface ManifestIndex {
@@ -118,16 +169,80 @@ export function parseManifest(input: unknown): AssetManifest {
   const seenWasmIds = new Set<string>()
   const shaSizes = new Map<string, number>()
 
+  const seenTlsModuleIds = new Map<number, string>()
+  const noteObjectSize = (sha256: string, size: number): void => {
+    const knownSize = shaSizes.get(sha256)
+    if (knownSize !== undefined && knownSize !== size) {
+      issues.push(`conflicting size for sha256 ${sha256}`)
+    }
+    shaSizes.set(sha256, size)
+  }
+
   for (const wasm of decoded.wasm) {
     if (seenWasmIds.has(wasm.id)) {
       issues.push(`duplicate wasm id: ${wasm.id}`)
     }
     seenWasmIds.add(wasm.id)
-    const knownSize = shaSizes.get(wasm.sha256)
-    if (knownSize !== undefined && knownSize !== wasm.size) {
-      issues.push(`conflicting size for sha256 ${wasm.sha256}`)
+    noteObjectSize(wasm.sha256, wasm.size)
+    if (wasm.initialPages !== undefined && wasm.initialPages <= 0) {
+      issues.push(`wasm ${wasm.id}: initialPages must be > 0`)
     }
-    shaSizes.set(wasm.sha256, wasm.size)
+    if (wasm.maxPages !== undefined) {
+      if (wasm.maxPages <= 0 || wasm.maxPages > 65_536) {
+        issues.push(`wasm ${wasm.id}: maxPages must be in 1..65536`)
+      }
+    }
+    if (
+      wasm.initialPages !== undefined &&
+      wasm.maxPages !== undefined &&
+      wasm.initialPages > wasm.maxPages
+    ) {
+      issues.push(`wasm ${wasm.id}: initialPages exceeds maxPages`)
+    }
+    if (wasm.dataInit === "passive-once") {
+      if (wasm.initFlagAddr === undefined) {
+        issues.push(`wasm ${wasm.id}: passive-once requires initFlagAddr`)
+      } else if (wasm.initFlagAddr % 4 !== 0) {
+        issues.push(`wasm ${wasm.id}: initFlagAddr must be 4-byte aligned`)
+      }
+    } else if (wasm.initFlagAddr !== undefined) {
+      issues.push(`wasm ${wasm.id}: initFlagAddr requires passive-once dataInit`)
+    }
+    if (wasm.memoryImage !== undefined) {
+      if (wasm.dataInit !== "host-image-once") {
+        issues.push(`wasm ${wasm.id}: memoryImage requires host-image-once dataInit`)
+      }
+      noteObjectSize(wasm.memoryImage.sha256, wasm.memoryImage.size)
+    }
+    if (wasm.tls !== undefined) {
+      const tls = wasm.tls
+      const duplicate = seenTlsModuleIds.get(tls.moduleId)
+      if (duplicate !== undefined) {
+        issues.push(`duplicate TLS moduleId ${tls.moduleId}: ${wasm.id} vs ${duplicate}`)
+      }
+      seenTlsModuleIds.set(tls.moduleId, wasm.id)
+      if (tls.tpOffset > 0) {
+        issues.push(`wasm ${wasm.id}: tls.tpOffset must be <= 0`)
+      }
+      if (tls.align !== undefined) {
+        if (tls.align <= 0 || tls.align > 64 || (tls.align & (tls.align - 1)) !== 0) {
+          issues.push(`wasm ${wasm.id}: tls.align must be a power of two in 1..64`)
+        }
+      }
+      const tdataBytes = (tls.tdata?.length ?? 0) / 2
+      if (tls.tdataSize !== undefined && tls.tdataSize !== tdataBytes) {
+        issues.push(`wasm ${wasm.id}: tls.tdataSize does not match tdata hex length`)
+      }
+    }
+  }
+  const tlsModuleIds = [...seenTlsModuleIds.keys()].sort((a, b) => a - b)
+  for (let index = 0; index < tlsModuleIds.length; index += 1) {
+    if (tlsModuleIds[index] !== index) {
+      issues.push(
+        `tls.moduleId values must be contiguous 0..${tlsModuleIds.length - 1} (got ${tlsModuleIds.join(",")})`
+      )
+      break
+    }
   }
 
   for (const asset of decoded.assets) {
@@ -144,7 +259,7 @@ export function parseManifest(input: unknown): AssetManifest {
     if (knownSize !== undefined && knownSize !== asset.size) {
       issues.push(`conflicting size for sha256 ${asset.sha256}`)
     }
-    shaSizes.set(asset.sha256, asset.size)
+    noteObjectSize(asset.sha256, asset.size)
   }
 
   if (issues.length > 0) {
@@ -175,6 +290,7 @@ export function buildManifestIndex(manifest: AssetManifest): ManifestIndex {
       priority: ManifestPriority
       logicalPaths: Array<string>
       wasmIds: Array<string>
+      memoryImageIds: Array<string>
     }
   >()
   const shaToLogicalPaths = new Map<string, Array<string>>()
@@ -187,7 +303,15 @@ export function buildManifestIndex(manifest: AssetManifest): ManifestIndex {
       }
       return existing
     }
-    const created = { sha256, size, key, priority, logicalPaths: [], wasmIds: [] }
+    const created = {
+      sha256,
+      size,
+      key,
+      priority,
+      logicalPaths: [],
+      wasmIds: [],
+      memoryImageIds: [],
+    }
     objects.set(sha256, created)
     return created
   }
@@ -196,6 +320,15 @@ export function buildManifestIndex(manifest: AssetManifest): ManifestIndex {
     wasmById.set(wasm.id, wasm)
     const obj = objectFor(wasm.sha256, wasm.size, wasm.key, wasm.priority)
     obj.wasmIds.push(wasm.id)
+    if (wasm.memoryImage) {
+      const imageObj = objectFor(
+        wasm.memoryImage.sha256,
+        wasm.memoryImage.size,
+        wasm.memoryImage.key,
+        wasm.memoryImage.priority
+      )
+      imageObj.memoryImageIds.push(wasm.id)
+    }
   }
 
   for (const asset of manifest.assets) {
@@ -236,5 +369,6 @@ export function assetEntryToDownloadObject(entry: WasmModuleEntry | AssetEntry):
     priority: entry.priority,
     logicalPaths: [],
     wasmIds: [],
+    memoryImageIds: [],
   }
 }

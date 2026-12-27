@@ -1,0 +1,10 @@
+name = "pthread_self_scan"
+kind = "pthread_self_scan"
+root = "vendor/depots/661/27196539"
+symbols = ["pthread_self", "ThreadGetCurrentId"]
+
+[expect]
+elf_files = 39
+pc32_call_sites = 3793
+pointer_dereference_sites = 0
+pass = true

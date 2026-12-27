@@ -1,0 +1,11 @@
+name = "extern_trampoline"
+kind = "extern_trampoline"
+fixture = "lifter/verify/fixtures/extern_trampoline.s"
+extern_base = 0x6d000000
+extern_size = 0x10000
+external_target = 0x6d000010
+direct_target = 0x6d000020
+args = [0x11223344, 0x55667788, 0x99aabbcc]
+internal_arg = 0x12345670
+entry_esp = 0x3e0000
+ret_sentinel = 0x12345678

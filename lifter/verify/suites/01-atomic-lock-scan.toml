@@ -1,0 +1,10 @@
+name = "atomic_lock_scan"
+kind = "lock_scan"
+root = "vendor/depots/661/27196539"
+
+[expect]
+elf_files = 39
+lock_prefix_sites = 9391
+unsupported = 0
+lock_unsupported = 0
+unresolved = 0

@@ -1,5 +1,5 @@
-import type { SdlHostCallbacks } from "./callbacks"
-import type { HostAllocator, WasmMemory } from "./memory"
+import type { SdlHostCallbacks } from "./callbacks.ts"
+import type { HostAllocator, WasmMemory } from "./memory.ts"
 
 export const VULKAN_EXTENSIONS: ReadonlyArray<string> = [
   "VK_KHR_surface",

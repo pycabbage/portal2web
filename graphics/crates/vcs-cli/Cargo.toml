@@ -1,0 +1,13 @@
+[package]
+name = "vcs-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "vcs"
+path = "src/main.rs"
+
+[dependencies]
+vcs-core = { path = "../vcs-core" }
+serde.workspace = true
+serde_json.workspace = true

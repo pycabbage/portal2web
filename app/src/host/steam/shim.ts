@@ -1,7 +1,7 @@
-import type { HostAllocator, WasmMemory } from "../sdl/memory"
-import { SteamInterfaces } from "./interfaces"
-import type { SteamInterfaceObject, SteamInterfacesOptions } from "./interfaces"
-import { SteamLocalStore } from "./store"
+import type { HostAllocator, WasmMemory } from "../sdl/memory.ts"
+import { SteamInterfaces } from "./interfaces.ts"
+import type { SteamInterfaceObject, SteamInterfacesOptions } from "./interfaces.ts"
+import { SteamLocalStore } from "./store.ts"
 
 export const STEAM_SYMBOLS = [
   "SteamAPI_GetHSteamPipe",

@@ -1,0 +1,54 @@
+name = "diff_load_base"
+kind = "diff_load_base"
+fixture_c = "lifter/verify/fixtures/load_base.c"
+fixture_s = "lifter/verify/fixtures/load_base_abs.s"
+real_elf = "vendor/depots/661/27196539/bin/linux32/libtier0.so"
+cases = 4
+seed = 20261227
+base = 0x10000000
+
+[[fixture_functions]]
+name = "lb_rel_call"
+stack_args = [0, 1, 0xffffffff]
+[[fixture_functions]]
+name = "lb_branch"
+stack_args = [0, 1, 2, 0xffffffff]
+[[fixture_functions]]
+name = "lb_abs_const"
+stack_args = [0]
+[[fixture_functions]]
+name = "lb_abs_load"
+patch_symbol = "g_value"
+stack_args = [0]
+[[fixture_functions]]
+name = "lb_abs_store"
+patch_symbol = "g_value"
+stack_args = [0x12345678]
+[[fixture_functions]]
+name = "lb_pic_get"
+patch_symbol = "g_value"
+stack_args = [0]
+[[fixture_functions]]
+name = "lb_ptr_call"
+stack_args = [1, 0x1234]
+[[fixture_functions]]
+name = "lb_jmp_tab"
+stack_args = [0, 1, 2, 5]
+
+[[tier_functions]]
+name = "0x16e90"
+patch = 0x5db00
+stack_args = [0, 1, 2]
+[[tier_functions]]
+name = "0x16e70"
+patch = 0x5db00
+stack_args = [0, 1, 2]
+[[tier_functions]]
+name = "0x16e10"
+stack_args = [0, 1, 2]
+[[tier_functions]]
+name = "0x1b9e0"
+stack_args = [0, 1, 2]
+[[tier_functions]]
+name = "0x1a6a0"
+stack_args = [0, 1, 2]

@@ -1,4 +1,4 @@
-import type { WasmMemory } from "./memory"
+import type { WasmMemory } from "./memory.ts"
 
 export const SDL_EVENT_BYTES = 56
 export const SDL_AUDIO_SPEC_BYTES = 24
