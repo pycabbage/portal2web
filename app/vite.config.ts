@@ -19,6 +19,7 @@ export default defineConfig({
   ],
   fmt: {
     ignorePatterns: [".cloudflare/**"],
+    printWidth: 80,
     semi: false,
     trailingComma: "es5",
   },
@@ -27,5 +28,21 @@ export default defineConfig({
     env: workersLint.env,
     ignorePatterns: [...workersLint.ignorePatterns, ".cloudflare/"],
     options: { typeAware: true, typeCheck: true },
+    rules: {
+      "typescript/consistent-type-assertions": [
+        "error",
+        {
+          assertionStyle: "never",
+        },
+      ],
+      "typescript/no-unsafe-function-type": "error",
+      "typescript/ban-ts-comment": "error",
+      "no-var": "error",
+      "func-style": ["error", "declaration"],
+      "typescript/consistent-type-definitions": "error",
+      "typescript/no-deprecated": "error",
+      "no-restricted-globals": ["error", "globalThis", "window"],
+      "unicorn/prefer-global-this": "error",
+    },
   },
 })
