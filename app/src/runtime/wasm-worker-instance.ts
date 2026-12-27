@@ -5,6 +5,7 @@ import { SdlSharedState } from "../host/sdl/sab.ts"
 import { SteamShim } from "../host/steam/shim.ts"
 import { D3D9Shim } from "../host/d3d9/shim.ts"
 import { D3D9SharedState } from "../host/d3d9/shared.ts"
+import { createCp3D3D9DrawShaderLibrary } from "../host/d3d9/fixture-shaders.ts"
 import {
   WasmImportResolver,
   createSharedAtomicHostAllocator,
@@ -24,6 +25,7 @@ export interface WorkerInstanceInit {
   readonly d3d9Shared?: SharedArrayBuffer
   readonly d3d9Width?: number
   readonly d3d9Height?: number
+  readonly d3d9FixtureShaders?: boolean
   readonly hostHeapBase?: number
   readonly hostHeapSize?: number
   readonly hostStubSymbols?: ReadonlyArray<string>
@@ -164,6 +166,7 @@ export function instantiateWorkerInstance(
       allocator: sharedHeapAllocator,
       gpuCommands: init.gpuCommands,
       sharedState: new D3D9SharedState(init.d3d9Shared),
+      shaderLibrary: init.d3d9FixtureShaders ? createCp3D3D9DrawShaderLibrary() : undefined,
       width: init.d3d9Width ?? 640,
       height: init.d3d9Height ?? 480,
     })

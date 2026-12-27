@@ -840,11 +840,29 @@ export class D3D9Shim {
     return record.refCount
   }
 
+  private releaseChildObject(ptr: number): void {
+    if (ptr === 0) {
+      return
+    }
+    const destroyed = this.om.release(ptr)
+    if (destroyed) {
+      this.cleanupObject(destroyed)
+    }
+  }
+
   private cleanupObject(record: D3D9ObjectRecord): void {
     switch (record.interfaceName) {
       case "IDirect3DDevice9": {
         const device = this.devices.get(record.ptr)
         if (device) {
+          // The device owns its swap chain (including the back buffer) and all
+          // resources created through it; releasing them avoids leaking live
+          // COM records when the app only releases IDirect3DDevice9.
+          this.releaseChildObject(device.swapChainPtr)
+          for (const ownedPtr of device.ownedObjects) {
+            this.releaseChildObject(ownedPtr)
+          }
+          device.ownedObjects.clear()
           this.recorder.recordDestroyResource(device.constantBuffers.vsFloat)
           this.recorder.recordDestroyResource(device.constantBuffers.vsBool)
           this.recorder.recordDestroyResource(device.constantBuffers.vsInt)
@@ -856,10 +874,18 @@ export class D3D9Shim {
         }
         break
       }
-      case "IDirect3DTexture9":
+      case "IDirect3DTexture9": {
+        const data = asObjectRecord<TextureData>(record).data
+        // Cached level surfaces hold the texture's implicit reference; drop
+        // them when the texture itself is destroyed.
+        for (const surfacePtr of data.surfaces.values()) {
+          this.releaseChildObject(surfacePtr)
+        }
+        data.surfaces.clear()
         this.recorder.recordDestroyResource(record.handle)
         this.sharedState?.clearTextureSurfaces(record.handle)
         break
+      }
       case "IDirect3DSurface9": {
         const surface = asObjectRecord<SurfaceData>(record).data
         if (surface.ownTexture && surface.textureHandle !== 0) {

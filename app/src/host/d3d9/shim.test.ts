@@ -5,6 +5,7 @@ import {
   GPU_OP_CREATE_RENDER_PIPELINE,
   GPU_OP_CREATE_SAMPLER,
   GPU_OP_CREATE_SHADER_MODULE,
+  GPU_OP_DESTROY_RESOURCE,
   GPU_OP_DRAW_PRIMITIVES,
   GPU_OP_PRESENT,
   GPU_OP_RESIZE,
@@ -744,6 +745,79 @@ describe("D3D9 device, resources and recorder", () => {
     expect(context.shim.invokeCom(ib, D3D9_SLOTS.IDirect3DIndexBuffer9.Unlock)).toBe(S_OK)
     commands = drainCommands(context.gpuCommands)
     expect(commands.some((cmd) => cmd.descriptor.opcode === GPU_OP_WRITE_BUFFER)).toBe(true)
+  })
+
+  it("releases cached texture surfaces and device-owned objects on destruction", () => {
+    const context = setup()
+    const { d3d9, device } = setupDevice(context)
+    drainCommands(context.gpuCommands)
+
+    const outTexture = context.allocator.alloc(4)
+    expect(
+      context.shim.invokeMethod(
+        "IDirect3DDevice9",
+        device,
+        "CreateTexture",
+        2,
+        2,
+        1,
+        0,
+        D3DFMT_A8R8G8B8,
+        D3DPOOL_MANAGED,
+        outTexture,
+        0
+      )
+    ).toBe(S_OK)
+    const texture = context.memory.u32(outTexture)
+    const textureHandle = context.shim.om.lookup(texture)?.handle ?? 0
+    expect(textureHandle).not.toBe(0)
+    const outSurface = context.allocator.alloc(4)
+    expect(
+      context.shim.invokeCom(texture, D3D9_SLOTS.IDirect3DTexture9.GetSurfaceLevel, 0, outSurface)
+    ).toBe(S_OK)
+    const surface = context.memory.u32(outSurface)
+    const locked = context.allocator.alloc(D3DLOCKED_RECT_BYTES)
+    expect(
+      context.shim.invokeCom(surface, D3D9_SLOTS.IDirect3DSurface9.LockRect, locked, 0, 0)
+    ).toBe(S_OK)
+    expect(context.shim.invokeCom(surface, D3D9_SLOTS.IDirect3DSurface9.UnlockRect)).toBe(S_OK)
+    // Releasing the app reference leaves the texture's implicit surface ref.
+    expect(context.shim.invokeCom(surface, 2)).toBe(1)
+    expect(context.shim.om.lookup(surface)).toBeDefined()
+
+    const outVb = context.allocator.alloc(4)
+    expect(
+      context.shim.invokeMethod(
+        "IDirect3DDevice9",
+        device,
+        "CreateVertexBuffer",
+        16,
+        0,
+        0,
+        0,
+        outVb,
+        0
+      )
+    ).toBe(S_OK)
+    const vb = context.memory.u32(outVb)
+    const vbHandle = context.shim.om.lookup(vb)?.handle ?? 0
+    expect(vbHandle).not.toBe(0)
+    drainCommands(context.gpuCommands)
+
+    expect(context.shim.invokeCom(texture, 2)).toBe(0)
+    expect(context.shim.om.lookup(surface)).toBeUndefined()
+    expect(context.shim.om.lookup(texture)).toBeUndefined()
+    expect(context.shim.om.lookup(vb)).toBeDefined()
+
+    // Device owns the swap chain/back buffer and un-released child resources.
+    expect(context.shim.invokeCom(device, 2)).toBe(0)
+    expect(context.shim.invokeCom(d3d9, 2)).toBe(0)
+    expect(context.shim.om.allObjects()).toEqual([])
+    const destroyed = drainCommands(context.gpuCommands)
+      .filter((command) => command.descriptor.opcode === GPU_OP_DESTROY_RESOURCE)
+      .map((command) => command.descriptor.handle)
+    expect(destroyed).toContain(textureHandle)
+    expect(destroyed).toContain(vbHandle)
   })
 
   it("records Clear + shader pipeline + UBO + texture bind group + indexed draw and caches pipelines", () => {

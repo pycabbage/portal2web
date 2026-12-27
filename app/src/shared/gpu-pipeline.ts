@@ -221,7 +221,9 @@ function isGpuDescriptor<T>(value: unknown): value is T {
 }
 
 export function decodeGpuDescriptor<T>(bytes: Uint8Array): T {
-  const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes))
+  // TextDecoder.decode rejects SharedArrayBuffer-backed views in Chrome; copy
+  // the small descriptor payload before decoding.
+  const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.slice()))
   if (!isGpuDescriptor<T>(parsed)) {
     throw new Error("gpu descriptor payload must be a JSON object")
   }

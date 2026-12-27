@@ -1,5 +1,6 @@
 mod diff;
 mod harness;
+mod multi;
 mod scan;
 mod tls;
 mod util;
@@ -157,6 +158,7 @@ fn run_suite(ctx: &Ctx, path: &Path) -> Result<serde_json::Value, String> {
         "diff_load_base" => diff::diff_load_base(ctx, &val),
         "extern_trampoline" => harness::extern_trampoline(ctx, &val),
         "invoke_addr" => harness::invoke_addr(ctx, &val),
+        "multi_elf_link" => multi::multi_elf_link(ctx, &val),
         other => Err(format!("unknown suite kind {other}")),
     }
 }

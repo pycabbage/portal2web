@@ -45,6 +45,39 @@ ld -m elf_i386 -shared -z notext -Ttext=0x10000 -Tdata=0x20000 -Tbss=0x22000 "$C
   --shared-memory --data-init host --memory-image-out "$OUT/cp3-d3d9-frame.mem" \
   --extern-base 0x6d000000 --extern-size 0x10000
 
+# CP3 D3D9 immediate-mode draw fixture: CreateVertexBuffer/IndexBuffer/Texture/
+# VertexDeclaration/Shaders + indexed DrawIndexedPrimitive through the same
+# __p2w_external_call trampoline range. Fixed g_present_params=0x22000 /
+# g_results=0x22040 layout; meta must have no lift traps.
+DRAW_ASM="$SCRIPT_DIR/fixtures/cp3_d3d9_draw.s"
+DRAW_OBJ="$OUT/cp3-d3d9-draw.o"
+DRAW_SO="$OUT/cp3-d3d9-draw.so"
+as --32 "$DRAW_ASM" -o "$DRAW_OBJ"
+ld -m elf_i386 -shared -z notext -Ttext=0x10000 -Tdata=0x20000 -Tbss=0x22000 "$DRAW_OBJ" -o "$DRAW_SO"
+"$LIFT_POC" "$DRAW_SO" run "$OUT/cp3-d3d9-draw.wasm" "$OUT/cp3-d3d9-draw.meta.json" 16 \
+  --shared-memory --data-init host --memory-image-out "$OUT/cp3-d3d9-draw.mem" \
+  --extern-base 0x6d000000 --extern-size 0x10000
+DRAW_META="$OUT/cp3-d3d9-draw.meta.json" node --input-type=module -e '
+import fs from "node:fs"
+const meta = JSON.parse(fs.readFileSync(process.env.DRAW_META, "utf8"))
+if (!Array.isArray(meta.traps) || meta.traps.length !== 0) {
+  throw new Error("cp3-d3d9-draw has lift traps: " + JSON.stringify(meta.traps))
+}
+if (!(meta.used_imports ?? []).includes("Direct3DCreate9")) {
+  throw new Error("cp3-d3d9-draw meta missing Direct3DCreate9 import")
+}
+if (!(meta.runtime_imports ?? []).includes("__p2w_external_call")) {
+  throw new Error("cp3-d3d9-draw meta missing runtime import __p2w_external_call")
+}
+if (
+  !meta.extern_range ||
+  meta.extern_range.base_u32 !== 0x6d000000 ||
+  meta.extern_range.size !== 0x10000
+) {
+  throw new Error("cp3-d3d9-draw meta missing/invalid extern_range")
+}
+'
+
 # CP3 MatQueue lifted pthread fixture: matq_entry is lifted via a dead-but-
 # reachable direct call from run, dispatched through p2w_invoke on a Worker
 # pool thread (pthread_create/pthread_join/pthread_self runtime imports).

@@ -573,7 +573,7 @@ impl<'a> Emit<'a> {
         self.ins(Instruction::I32Sub);
         self.global_set(g(Reg32::Esp));
         self.global_get(g(Reg32::Esp));
-        self.i32c(self.loaded.base.wrapping_add(ret) as i32);
+        self.i32c(self.loaded.addr_base.wrapping_add(ret) as i32);
         self.ins(Instruction::I32Store(ma(2)));
     }
 
@@ -785,7 +785,7 @@ impl<'a> Emit<'a> {
         let entries: Vec<(u32, usize)> = self.func_map.iter().map(|(a, i)| (*a, *i)).collect();
         for (addr, fi) in entries {
             self.local_get(L_T);
-            self.i32c(self.loaded.base.wrapping_add(addr) as i32);
+            self.i32c(self.loaded.addr_base.wrapping_add(addr) as i32);
             self.ins(Instruction::I32Eq);
             self.ins(Instruction::If(BlockType::Empty));
             self.push_ret(ret);
@@ -3079,7 +3079,7 @@ fn emit_has_addr_body(loaded: &LoadedImage, prog: &Program) -> Function {
     for f in &prog.funcs {
         body.instruction(&Instruction::LocalGet(0));
         body.instruction(&Instruction::I32Const(
-            loaded.base.wrapping_add(f.addr) as i32
+            loaded.addr_base.wrapping_add(f.addr) as i32
         ));
         body.instruction(&Instruction::I32Eq);
         body.instruction(&Instruction::If(BlockType::Empty));
@@ -3113,7 +3113,7 @@ fn emit_invoke_body(loaded: &LoadedImage, prog: &Program, total_imports: usize) 
     for (fi, f) in prog.funcs.iter().enumerate() {
         body.instruction(&Instruction::LocalGet(0));
         body.instruction(&Instruction::I32Const(
-            loaded.base.wrapping_add(f.addr) as i32
+            loaded.addr_base.wrapping_add(f.addr) as i32
         ));
         body.instruction(&Instruction::I32Eq);
         body.instruction(&Instruction::If(BlockType::Empty));
@@ -3191,6 +3191,15 @@ pub fn emit_module_with_config(
         .iter()
         .enumerate()
         .map(|(i, f)| (f.addr, i))
+        .collect();
+    let ctor_indices: Vec<usize> = loaded
+        .ctors
+        .iter()
+        .filter_map(|c| {
+            func_map
+                .get(&c.addr.wrapping_sub(loaded.addr_base))
+                .copied()
+        })
         .collect();
 
     let pages = cfg.memory_min_pages.max(1);
@@ -3280,6 +3289,9 @@ pub fn emit_module_with_config(
     }
     functions.function(invoke_type); // p2w_has_addr
     functions.function(invoke_type); // p2w_invoke
+    if !ctor_indices.is_empty() {
+        functions.function(1); // __wasm_call_ctors
+    }
     module.section(&functions);
 
     if !cfg.shared_memory {
@@ -3362,6 +3374,9 @@ pub fn emit_module_with_config(
     let invoke_idx = has_addr_idx + 1;
     exports.export("p2w_has_addr", ExportKind::Func, has_addr_idx);
     exports.export("p2w_invoke", ExportKind::Func, invoke_idx);
+    if !ctor_indices.is_empty() {
+        exports.export("__wasm_call_ctors", ExportKind::Func, invoke_idx + 1);
+    }
     module.section(&exports);
 
     if passive {
@@ -3479,7 +3494,7 @@ pub fn emit_module_with_config(
                     entries.sort();
                     for (addr, bi) in entries {
                         em.local_get(L_T);
-                        em.i32c(em.loaded.base.wrapping_add(addr) as i32);
+                        em.i32c(em.loaded.addr_base.wrapping_add(addr) as i32);
                         em.ins(Instruction::I32Eq);
                         em.ins(Instruction::If(BlockType::Empty));
                         em.i32c(bi as i32);
@@ -3670,6 +3685,46 @@ pub fn emit_module_with_config(
     }
     code.function(&emit_has_addr_body(loaded, prog));
     code.function(&emit_invoke_body(loaded, prog, total_imports));
+    if !ctor_indices.is_empty() {
+        // No-arg cdecl ctor dispatch: save x86 esp/eax, call each ctor with a
+        // fresh return slot [S-4]=0, restore esp after each call, early-return
+        // when esp==0, then restore esp/eax.
+        let mut b = Function::new([(2u32, ValType::I32)]); // 0 = S, 1 = saved eax
+        let ins = |b: &mut Function, i: Instruction<'static>| {
+            b.instruction(&i);
+        };
+        ins(&mut b, Instruction::GlobalGet(g(Reg32::Esp)));
+        ins(&mut b, Instruction::LocalTee(0));
+        ins(&mut b, Instruction::I32Eqz);
+        ins(&mut b, Instruction::If(BlockType::Empty));
+        ins(&mut b, Instruction::Return);
+        ins(&mut b, Instruction::End);
+        ins(&mut b, Instruction::GlobalGet(g(Reg32::Eax)));
+        ins(&mut b, Instruction::LocalSet(1));
+        for fi in &ctor_indices {
+            ins(&mut b, Instruction::LocalGet(0));
+            ins(&mut b, Instruction::I32Const(4));
+            ins(&mut b, Instruction::I32Sub);
+            ins(&mut b, Instruction::I32Const(0));
+            ins(&mut b, Instruction::I32Store(ma(2)));
+            ins(&mut b, Instruction::LocalGet(0));
+            ins(&mut b, Instruction::I32Const(4));
+            ins(&mut b, Instruction::I32Sub);
+            ins(&mut b, Instruction::GlobalSet(g(Reg32::Esp)));
+            ins(
+                &mut b,
+                Instruction::Call(total_imports as u32 + 1 + *fi as u32),
+            );
+            ins(&mut b, Instruction::LocalGet(0));
+            ins(&mut b, Instruction::GlobalSet(g(Reg32::Esp)));
+        }
+        ins(&mut b, Instruction::LocalGet(0));
+        ins(&mut b, Instruction::GlobalSet(g(Reg32::Esp)));
+        ins(&mut b, Instruction::LocalGet(1));
+        ins(&mut b, Instruction::GlobalSet(g(Reg32::Eax)));
+        ins(&mut b, Instruction::End);
+        code.function(&b);
+    }
     module.section(&code);
 
     let image_base = loaded.base as usize;

@@ -62,6 +62,7 @@ export interface WasmBootOptions {
   readonly d3d9Shared?: SharedArrayBuffer
   readonly d3d9Width?: number
   readonly d3d9Height?: number
+  readonly d3d9FixtureShaders?: boolean
   readonly unresolvedPolicy?: "error" | "stub"
   readonly onUnresolvedCall?: (item: UnresolvedWasmImport) => void
   readonly clock?: (clockId: number) => bigint
@@ -356,6 +357,7 @@ export async function bootWasmFromManifest(
     d3d9Shared: options.d3d9Shared,
     d3d9Width: options.d3d9Width,
     d3d9Height: options.d3d9Height,
+    d3d9FixtureShaders: options.d3d9FixtureShaders,
     workerHostStubSymbols: [...workerHostStubSymbols],
   })
   bootEvents.push("target-instantiated")

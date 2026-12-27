@@ -1150,7 +1150,7 @@ async function createWebGpuExecutor(
         }
         case GPU_OP_CREATE_SHADER_MODULE: {
           const source = new TextDecoder().decode(
-            resolveSourceView(descriptor.c, descriptor.a, descriptor.b)
+            resolveSourceView(descriptor.c, descriptor.a, descriptor.b).slice()
           )
           shaderModules.set(
             descriptor.handle,

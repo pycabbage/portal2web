@@ -30,9 +30,10 @@ Portal 2 → ブラウザ(WebAssembly + WebGPU)移植プロジェクトの設計
 | `14-cp2-loader-verification.md` (+ `dist/verify/14-cp2-real-browser-results.json`, `dist/verify/14-cp2-stub-xref-summary.json`) | CP2 ローダー検証: 実 libtier0 lifted wasm(HostImageOnce / passive-once / pthread_self / TLS)の Node/ブラウザ boot・COOP/COEP・Worker プール P=2・unresolved=0、libmimalloc 非空 `.tdata` の GD TLS 2 Worker 分離、全 39 .so の stdio/fs/dl 静的 xref と最小 host shim、Cloudflare preview 検証 |
 | `15-render-worker-separation.md` | CP3 前半: Render Worker の OffscreenCanvas/WebGPU 所有分離、SAB GPU command ring(head/tail/sequence キャッシュライン分離、固定長記述子、handle 表、async map/readback 完了 futex)、SAB ビュー直渡し検出と Firefox copy fallback、Chrome 148 描画/色/リサイズ/2D fallback と Firefox Nightly 139 の検証 |
 | `17-cp3-d3d9-matq-verification.md` | CP3 後半(fixture 範囲): D3D9 external trampoline、lifted D3D9 frame / MatQueue-like pthread fixture、共有 D3D9 SAB 状態・producer lock/shared arena、Worker プール D3D9Shim + `p2w_invoke`、`?autorun=1` 実 app 経路。Chrome 148 headless WebGPU で CLEAR 青/緑の表示と console error 0 を確認 |
+| `18-cp3-d3d9-draw-browser-verification.md` | CP3 後半 D3D9 indexed draw fixture(`cp3-d3d9-draw`): VS/PS/VB/IB/texture/VDecl/sampler/定数 + `DrawIndexedPrimitive` を実 app 経路(Game Worker `autorun` → D3D9Shim → GPU command ring → Render Worker WebGPU)で描画。Chrome 148 headless WebGPU で CLEAR `0xff1a2b4a` と texture×tint 三角形の期待画素一致、stubs=0、エラー 0 を確認。SAB view の `TextDecoder` 不具合も修正 |
 
 ### 詳細設計(`docs/design/`)
 | ファイル | 内容 |
 |---|---|
 | [`design/10-sdl2-steam-shim-abi.md`](design/10-sdl2-steam-shim-abi.md) | SDL2 83シンボル/Steam 25シンボル+vtable の i386 ABI仕様・SABレイアウト・ゼロコピー設計 |
-| [`design/11-multithreaded-runtime.md`](design/11-multithreaded-runtime.md) | v1 マルチスレッド実行詳細設計(Worker トポロジ、GPU 所有制約、wasm threads/TLS/futex、lifter atomic 要件、性能指標、CP/Gate)。CP3 前半(Render Worker 分離 / SAB GPU command ring 基盤)は V15、CP3 後半の D3D9/MatQueue fixture 範囲は V17 で実装・検証済み |
+| [`design/11-multithreaded-runtime.md`](design/11-multithreaded-runtime.md) | v1 マルチスレッド実行詳細設計(Worker トポロジ、GPU 所有制約、wasm threads/TLS/futex、lifter atomic 要件、性能指標、CP/Gate)。CP3 前半(Render Worker 分離 / SAB GPU command ring 基盤)は V15、CP3 後半の D3D9/MatQueue fixture 範囲は V17、D3D9 indexed draw fixture の実ブラウザ描画は V18 で実装・検証済み |

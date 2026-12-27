@@ -7,5 +7,6 @@ pub mod eh_frame;
 pub mod elf;
 pub mod ir;
 pub mod lift;
+pub mod link;
 pub mod reloc;
 pub mod wasm;

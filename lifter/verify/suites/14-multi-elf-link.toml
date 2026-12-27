@@ -1,0 +1,9 @@
+name = "multi_elf_link"
+kind = "multi_elf_link"
+fixture_dir = "lifter/verify/fixtures/multi"
+load_base_a = 0x01000000
+load_base_b = 0x01100000
+load_base_c = 0x01200000
+extern_base = 0x6d000000
+extern_size = 0x10000
+entry_esp = 0x02000000

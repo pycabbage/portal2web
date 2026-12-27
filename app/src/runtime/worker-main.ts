@@ -41,6 +41,7 @@ export interface RuntimeWorkerInitMessage {
   readonly d3d9Shared?: SharedArrayBuffer
   readonly d3d9Width?: number
   readonly d3d9Height?: number
+  readonly d3d9FixtureShaders?: boolean
   readonly hostHeapBase?: number
   readonly hostHeapSize?: number
   readonly hostStubSymbols?: ReadonlyArray<string>

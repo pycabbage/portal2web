@@ -69,6 +69,7 @@ export interface RuntimeHostOptions {
   readonly d3d9Shared?: SharedArrayBuffer
   readonly d3d9Width?: number
   readonly d3d9Height?: number
+  readonly d3d9FixtureShaders?: boolean
   readonly workerHostStubSymbols?: ReadonlyArray<string>
 }
 
@@ -217,6 +218,7 @@ export class RuntimeHost {
   private readonly d3d9Shared: SharedArrayBuffer | undefined
   private readonly d3d9Width: number | undefined
   private readonly d3d9Height: number | undefined
+  private readonly d3d9FixtureShaders: boolean
   private readonly hostStubSymbols: ReadonlyArray<string>
   private readonly workers: Array<WorkerState> = []
   private readonly workerErrorList: Array<RuntimeWorkerError> = []
@@ -254,6 +256,7 @@ export class RuntimeHost {
     this.d3d9Shared = options.d3d9Shared
     this.d3d9Width = options.d3d9Width
     this.d3d9Height = options.d3d9Height
+    this.d3d9FixtureShaders = options.d3d9FixtureShaders === true
     this.hostStubSymbols = options.workerHostStubSymbols ?? Object.keys(options.hostFunctions ?? {})
     this.threadTable = new ThreadTable(
       layout.buffer,
@@ -550,6 +553,7 @@ export class RuntimeHost {
         d3d9Shared: this.d3d9Shared,
         d3d9Width: this.d3d9Width,
         d3d9Height: this.d3d9Height,
+        d3d9FixtureShaders: this.d3d9FixtureShaders,
         hostHeapBase: this.layout.hostHeapBase,
         hostHeapSize: this.layout.hostHeapSize,
         hostStubSymbols: this.hostStubSymbols,

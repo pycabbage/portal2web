@@ -45,6 +45,8 @@ pub struct Reloc {
     pub sym_value: u32,
     pub sym_type: u8,
     pub sym_shndx: u16,
+    pub sym_bind: u8,
+    pub sym_size: u32,
     pub target_sec: usize,
     pub target_name: String,
 }
@@ -311,9 +313,9 @@ impl Elf32 {
                 .get(&link)
                 .and_then(|t| t.get(sym_idx as usize))
                 .cloned();
-            let (sym_name, sym_value, sym_type, sym_shndx) = match sym {
-                Some(s) => (s.name, s.value, s.st_type, s.shndx),
-                None => (String::new(), 0, 0, 0),
+            let (sym_name, sym_value, sym_type, sym_shndx, sym_bind, sym_size) = match sym {
+                Some(s) => (s.name, s.value, s.st_type, s.shndx, s.bind, s.size),
+                None => (String::new(), 0, 0, 0, 0, 0),
             };
             let target_name = sections
                 .get(target_sec)
@@ -328,6 +330,8 @@ impl Elf32 {
                 sym_value,
                 sym_type,
                 sym_shndx,
+                sym_bind,
+                sym_size,
                 target_sec,
                 target_name,
             });

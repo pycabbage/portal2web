@@ -10,6 +10,10 @@ import { SdlShim } from "../host/sdl/shim"
 import { SteamShim } from "../host/steam/shim"
 import { D3D9Shim } from "../host/d3d9/shim"
 import { D3D9SharedState, createD3D9SharedBuffer } from "../host/d3d9/shared"
+import {
+  createCp3D3D9DrawShaderLibrary,
+  usesCp3D3D9DrawFixtureShaders,
+} from "../host/d3d9/fixture-shaders"
 import { WasmMemory } from "../host/sdl/memory"
 import browserWorkerUrl from "../runtime/browser-worker.ts?worker&url"
 import { browserWorkerAdapter } from "../runtime/browser-adapter"
@@ -72,6 +76,7 @@ async function bootGame(): Promise<void> {
       d3d9Shared = currentD3d9Shared
       const currentWidth = frameWidth
       const currentHeight = frameHeight
+      const fixtureShaders = usesCp3D3D9DrawFixtureShaders(manifest.release)
       wasmBoot = await bootWasmFromManifest({
         manifest,
         assetFS,
@@ -83,6 +88,7 @@ async function bootGame(): Promise<void> {
         d3d9Shared: currentD3d9Shared,
         d3d9Width: currentWidth,
         d3d9Height: currentHeight,
+        d3d9FixtureShaders: fixtureShaders,
         hostImportFactory: currentGpuCommands
           ? ({ memory, allocator }) => {
               const view = new WasmMemory(memory)
@@ -91,6 +97,7 @@ async function bootGame(): Promise<void> {
                 allocator,
                 gpuCommands: currentGpuCommands,
                 sharedState: new D3D9SharedState(currentD3d9Shared),
+                shaderLibrary: fixtureShaders ? createCp3D3D9DrawShaderLibrary() : undefined,
                 width: currentWidth,
                 height: currentHeight,
               })
@@ -144,7 +151,8 @@ async function bootGame(): Promise<void> {
           )
         }
         const presented = d3d9Shim?.sharedState?.presentedFrames ?? 0
-        autorunSummary = ` autorun=ok eax=${result.eax} esp=${result.esp >>> 0} presented=${presented}`
+        const stubs = d3d9Shim?.stubCallCount() ?? 0
+        autorunSummary = ` autorun=ok eax=${result.eax} esp=${result.esp >>> 0} presented=${presented} stubs=${stubs}`
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error)
         booting = false

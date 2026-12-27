@@ -1079,6 +1079,16 @@ pub struct LiftCtx<'a> {
     pub loaded: &'a LoadedImage,
     pub fdes: &'a [Fde],
     pub extern_range: Option<ExternRange>,
+    /// Base used when reading instructions from memory_image (loaded.base for
+    /// single-ELF; the module's load base for linked modules).
+    pub decode_base: u32,
+    /// Memory image used for instruction/jump-table reads.
+    pub memory_image: &'a [u8],
+    /// Multi-ELF global resolver context (None for legacy single-ELF lifting).
+    pub linked: Option<&'a crate::link::LinkedLiftInfo>,
+    /// Module base added to decoded raw targets to form absolute addresses in
+    /// linked mode.
+    pub module_base: u32,
 }
 
 pub struct LiftOne {
@@ -1095,6 +1105,10 @@ impl<'a> LiftCtx<'a> {
             loaded,
             fdes,
             extern_range: None,
+            decode_base: loaded.base,
+            memory_image: &loaded.memory_image,
+            linked: None,
+            module_base: 0,
         }
     }
 
@@ -1109,10 +1123,52 @@ impl<'a> LiftCtx<'a> {
             loaded,
             fdes,
             extern_range,
+            decode_base: loaded.base,
+            memory_image: &loaded.memory_image,
+            linked: None,
+            module_base: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_linked(
+        elf: &'a Elf32,
+        loaded: &'a LoadedImage,
+        fdes: &'a [Fde],
+        extern_range: Option<ExternRange>,
+        module_base: u32,
+        memory_image: &'a [u8],
+        linked: &'a crate::link::LinkedLiftInfo,
+    ) -> Self {
+        Self {
+            elf,
+            loaded,
+            fdes,
+            extern_range,
+            decode_base: module_base,
+            memory_image,
+            linked: Some(linked),
+            module_base,
         }
     }
 
     fn is_callable(&self, target: u32) -> bool {
+        if let Some(info) = self.linked {
+            let abs = self.module_base.wrapping_add(target);
+            if self.extern_range.map_or(false, |r| r.contains(abs)) {
+                return true;
+            }
+            if let Some(t) = info.plt_targets.get(&abs) {
+                return match t {
+                    Target::Internal(a) => info.func_starts.contains_key(a),
+                    _ => true,
+                };
+            }
+            if info.import_stubs.contains_key(&abs) {
+                return true;
+            }
+            return info.func_starts.contains_key(&abs);
+        }
         if self.extern_range.map_or(false, |r| r.contains(target)) {
             return true;
         }
@@ -1176,6 +1232,22 @@ impl<'a> LiftCtx<'a> {
     }
 
     pub fn resolve_call(&self, target: u32) -> Option<Target> {
+        if let Some(info) = self.linked {
+            let abs = self.module_base.wrapping_add(target);
+            if self.extern_range.map_or(false, |r| r.contains(abs)) {
+                return None;
+            }
+            if let Some(t) = info.plt_targets.get(&abs) {
+                return Some(*t);
+            }
+            if let Some(i) = info.import_stubs.get(&abs) {
+                return Some(Target::ImportFn(*i));
+            }
+            if info.func_starts.contains_key(&abs) {
+                return Some(Target::Internal(abs));
+            }
+            return None;
+        }
         if self.extern_range.map_or(false, |r| r.contains(target)) {
             return None;
         }
@@ -1192,11 +1264,10 @@ impl<'a> LiftCtx<'a> {
     }
 
     fn decode_one(&self, addr: u32, end: u32) -> Result<Instruction, String> {
-        let b = self.loaded.base as usize;
+        let b = self.decode_base as usize;
         let off = b + addr as usize;
         let lim = b + (end as usize).min(self.elf.image.len());
         let slice = self
-            .loaded
             .memory_image
             .get(off..lim)
             .ok_or("instruction window out of image")?;
@@ -1370,15 +1441,15 @@ impl<'a> LiftCtx<'a> {
                     if let Val::Mem(mem) = val {
                         if mem.base.is_none() && mem.index.is_some() {
                             let mut ta = mem.disp as usize;
-                            if self.loaded.base != 0u32 && ta < self.loaded.base as usize {
-                                ta = ta.wrapping_add(self.loaded.base as usize);
+                            if self.decode_base != 0u32 && ta < self.decode_base as usize {
+                                ta = ta.wrapping_add(self.decode_base as usize);
                             }
                             for _ in 0..256 {
-                                let Some(v) = self.loaded.memory_image.get(ta..ta + 4) else {
+                                let Some(v) = self.memory_image.get(ta..ta + 4) else {
                                     break;
                                 };
                                 let v = u32::from_le_bytes([v[0], v[1], v[2], v[3]]);
-                                let unbased = v.wrapping_sub(self.loaded.base);
+                                let unbased = v.wrapping_sub(self.decode_base);
                                 let target = if unbased >= start && unbased < end {
                                     unbased
                                 } else if v >= start && v < end {

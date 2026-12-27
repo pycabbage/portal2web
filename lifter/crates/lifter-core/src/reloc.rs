@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 
 use crate::elf::{Elf32, Reloc};
 
+pub const R_386_NONE: u32 = 0;
 pub const R_386_32: u32 = 1;
 pub const R_386_PC32: u32 = 2;
+pub const R_386_COPY: u32 = 5;
 pub const R_386_GLOB_DAT: u32 = 6;
 pub const R_386_JMP_SLOT: u32 = 7;
 pub const R_386_RELATIVE: u32 = 8;
@@ -44,6 +46,11 @@ pub struct TlsModuleLayout {
     /// Cross-module TLS symbol bindings: name -> (module_id, block_offset).
     /// Used for undefined STT_TLS symbols such as g_nThreadID.
     pub symbol_bindings: BTreeMap<String, (u32, u32)>,
+    /// Optional per-symbol TP offsets for cross-module TLS bindings. When a
+    /// bound symbol lives in another TLS module its TPOFF/LE/IE displacement
+    /// must use that module's tp_offset rather than this module's. Missing
+    /// entries fall back to this layout's tp_offset (legacy single-ELF).
+    pub symbol_tp_offsets: BTreeMap<String, i32>,
 }
 
 impl TlsModuleLayout {
@@ -66,6 +73,7 @@ impl TlsModuleLayout {
             tls_align: t.align.max(1),
             tdata: t.tdata.clone(),
             symbol_bindings: BTreeMap::new(),
+            symbol_tp_offsets: BTreeMap::new(),
         })
     }
     pub fn is_tls_reloc(r_type: u32) -> bool {
@@ -115,8 +123,36 @@ pub enum Target {
 }
 
 #[derive(Debug, Clone)]
+pub struct ModuleMeta {
+    pub path: String,
+    pub name: String,
+    pub load_base: u32,
+    /// Offset of this module's load base within the emitted memory image slice.
+    pub image_offset: u32,
+    pub image_size: u32,
+    pub image_end: u32,
+    pub tls_module_id: Option<u32>,
+    /// Loaded absolute addresses from this module's .init_array.
+    pub ctors: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CtorEntry {
+    pub module: usize,
+    pub module_name: String,
+    /// Loaded absolute constructor address.
+    pub addr: u32,
+    /// Module-local constructor offset.
+    pub local_addr: u32,
+}
+
+#[derive(Debug, Clone)]
 pub struct LoadedImage {
     pub base: u32,
+    /// Base added to IR function/block address values to form a loaded
+    /// address. Single-ELF has addr_base == base (IR addresses are local);
+    /// multi-ELF linked images use addr_base == 0 with absolute IR addresses.
+    pub addr_base: u32,
     pub memory_image: Vec<u8>,
     pub image_end: u32,
     pub synth_base: u32,
@@ -129,6 +165,8 @@ pub struct LoadedImage {
     pub textrel_count: usize,
     pub unresolved: Vec<String>,
     pub tls: Option<TlsModuleLayout>,
+    pub modules: Vec<ModuleMeta>,
+    pub ctors: Vec<CtorEntry>,
 }
 
 fn rd32_at(b: &[u8], off: usize) -> Option<u32> {
@@ -242,6 +280,13 @@ impl LoadedImage {
                 tls.as_ref()
                     .and_then(|t| t.symbol_bindings.get(&r.sym_name).copied())
             };
+            let binding_tp = if r.sym_name.is_empty() {
+                tp_offset
+            } else {
+                tls.as_ref()
+                    .and_then(|t| t.symbol_tp_offsets.get(&r.sym_name).copied())
+                    .unwrap_or(tp_offset)
+            };
             let (tls_mod, tls_off) = if let Some(b) = binding {
                 b
             } else if r.sym_type == 6 && r.sym_shndx != 0 {
@@ -269,7 +314,7 @@ impl LoadedImage {
                 R_386_RELATIVE => Some(addend.wrapping_add(base)),
                 R_386_TLS_TPOFF | R_386_TLS_TPOFF32 | R_386_TLS_LE | R_386_TLS_LE_32
                 | R_386_TLS_IE | R_386_TLS_GOTIE | R_386_TLS_IE_32 => Some(
-                    (tp_offset as u32)
+                    (binding_tp as u32)
                         .wrapping_add(tls_off)
                         .wrapping_add(addend),
                 ),
@@ -378,8 +423,19 @@ impl LoadedImage {
             a.max(b).max(data_base + 4)
         };
         let _ = synth_end;
+        let modules = vec![ModuleMeta {
+            path: String::new(),
+            name: "primary".into(),
+            load_base: base,
+            image_offset: 0,
+            image_size: image_end,
+            image_end,
+            tls_module_id: tls.as_ref().map(|t| t.module_id),
+            ctors: Vec::new(),
+        }];
         Ok(LoadedImage {
             base,
+            addr_base: base,
             memory_image,
             image_end,
             synth_base,
@@ -392,14 +448,18 @@ impl LoadedImage {
             textrel_count,
             unresolved,
             tls,
+            modules,
+            ctors: Vec::new(),
         })
     }
 
     /// Resolve a direct call target (link address or based stub address) to an import.
     pub fn find_import_stub(&self, target: u32) -> Option<usize> {
-        self.imports
-            .iter()
-            .position(|i| i.stub_addr == target || i.stub_addr.wrapping_sub(self.base) == target)
+        self.imports.iter().position(|i| {
+            i.stub_addr == target
+                || i.stub_addr.wrapping_sub(self.base) == target
+                || i.stub_addr.wrapping_sub(self.addr_base) == target
+        })
     }
 
     pub fn default_init_flag_addr(&self) -> u32 {
