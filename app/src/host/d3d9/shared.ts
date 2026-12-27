@@ -162,7 +162,6 @@ export class D3D9SharedState {
   private readonly free: Int32Array
   private readonly pend: Int32Array
   private readonly shReg: Int32Array
-  private readonly surfMap: Int32Array
 
   constructor(buffer: SharedArrayBuffer) {
     if (buffer.byteLength < D3D9_SHARED_BYTES) {
@@ -187,7 +186,6 @@ export class D3D9SharedState {
     this.free = new Int32Array(buffer, FREE_OFF, MAX_FREE * 2)
     this.pend = new Int32Array(buffer, PEND_OFF, MAX_PEND * 3)
     this.shReg = new Int32Array(buffer, SH_OFF, SH_CAP * SH_STRIDE)
-    this.surfMap = new Int32Array(buffer, SM_OFF, SM_CAP * SM_STRIDE)
   }
 
   allocHandle(): number {
@@ -638,56 +636,5 @@ export class D3D9SharedState {
       Atomics.notify(this.i32, lw)
     }
     return true
-  }
-
-  registerTextureSurface(th: number, lvl: number, ptr: number): void {
-    let free = -1
-    for (let s = 0; s < SM_CAP; s += 1) {
-      const b = s * SM_STRIDE
-      if (Atomics.load(this.surfMap, b) !== 1) {
-        if (free < 0) {
-          free = b
-        }
-        continue
-      }
-      if (
-        this.surfMap[b + 1] >>> 0 === th >>> 0 &&
-        (this.surfMap[b + 2] | 0) === (lvl | 0)
-      ) {
-        this.surfMap[b + 3] = ptr | 0
-        return
-      }
-    }
-    if (free < 0) {
-      throw new RangeError("shared texture surface table exhausted")
-    }
-    this.surfMap.set([th | 0, lvl | 0, ptr | 0], free + 1)
-    Atomics.store(this.surfMap, free, 1)
-  }
-
-  lookupTextureSurface(th: number, lvl: number): number | null {
-    for (let s = 0; s < SM_CAP; s += 1) {
-      const b = s * SM_STRIDE
-      if (
-        Atomics.load(this.surfMap, b) === 1 &&
-        this.surfMap[b + 1] >>> 0 === th >>> 0 &&
-        (this.surfMap[b + 2] | 0) === (lvl | 0)
-      ) {
-        return this.surfMap[b + 3] >>> 0
-      }
-    }
-    return null
-  }
-
-  clearTextureSurfaces(th: number): void {
-    for (let s = 0; s < SM_CAP; s += 1) {
-      const b = s * SM_STRIDE
-      if (
-        Atomics.load(this.surfMap, b) === 1 &&
-        this.surfMap[b + 1] >>> 0 === th >>> 0
-      ) {
-        Atomics.store(this.surfMap, b, 0)
-      }
-    }
   }
 }

@@ -125,7 +125,6 @@ export interface ManifestIndex {
   readonly objectsBySha: ReadonlyMap<string, ManifestObject>
   readonly criticalShas: ReadonlyArray<string>
   readonly backgroundShas: ReadonlyArray<string>
-  readonly shaToLogicalPaths: ReadonlyMap<string, ReadonlyArray<string>>
 }
 
 const TLS_MAP: ReadonlyArray<readonly [string, string]> = [
@@ -245,16 +244,20 @@ export function parseCodeAddress(value: unknown): number | undefined {
 
 const decodeManifest = Schema.decodeUnknownSync(AssetManifestSchema)
 
-function tlsSig(t: WasmTlsModuleEntry): string {
-  return [
+export function tlsSignature(
+  t: WasmTlsModuleEntry,
+  includePointer = true
+): string {
+  const parts = [
     t.moduleId,
     t.tpOffset,
     t.tdata ?? "",
     t.tdataSize ?? "",
     t.tbssSize ?? "",
     t.align ?? "",
-    t.tdataPtr ?? "",
-  ].join("|")
+    ...(includePointer ? [t.tdataPtr ?? ""] : []),
+  ]
+  return parts.join("|")
 }
 
 export function normalizeLogicalPath(input: string): string {
@@ -311,7 +314,7 @@ export function parseManifest(input: unknown): AssetManifest {
       check(dup !== undefined, `duplicate TLS moduleId ${t.moduleId}: ${lbl}`)
       legacyTls.set(t.moduleId, lbl)
     } else {
-      const [sig, prev] = [tlsSig(t), extTls.get(t.moduleId)]
+      const [sig, prev] = [tlsSignature(t), extTls.get(t.moduleId)]
       check(
         prev !== undefined && prev !== sig,
         `duplicate TLS moduleId ${t.moduleId}: ${lbl}`
@@ -492,7 +495,6 @@ export function parseManifestJson(text: string): AssetManifest {
 export function buildManifestIndex(manifest: AssetManifest): ManifestIndex {
   const wasmById = new Map<string, WasmModuleEntry>()
   const assetByPath = new Map<string, AssetEntry>()
-  const shaToLogicalPaths = new Map<string, Array<string>>()
   const objects = new Map<
     string,
     {
@@ -541,9 +543,6 @@ export function buildManifestIndex(manifest: AssetManifest): ManifestIndex {
   for (const a of manifest.assets) {
     assetByPath.set(normalizeLogicalPath(a.logicalPath), a)
     getObj(a.sha256, a.size, a.key, a.priority).logicalPaths.push(a.logicalPath)
-    const list = shaToLogicalPaths.get(a.sha256) ?? []
-    list.push(a.logicalPath)
-    shaToLogicalPaths.set(a.sha256, list)
   }
 
   const criticalShas: Array<string> = []
@@ -558,6 +557,5 @@ export function buildManifestIndex(manifest: AssetManifest): ManifestIndex {
     objectsBySha: objects,
     criticalShas,
     backgroundShas,
-    shaToLogicalPaths,
   }
 }

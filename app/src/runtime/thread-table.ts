@@ -236,8 +236,4 @@ export class ThreadTable {
       Atomics.wait(this.ints, jIdx, 0, Math.min(rem, 30_000))
     }
   }
-
-  snapshot(): ReadonlyArray<ThreadDescSnapshot> {
-    return Array.from({ length: this.descCount }, (_v, s) => this.read(s))
-  }
 }

@@ -342,8 +342,4 @@ export class D3D9ObjectManager {
     this.byHandle.delete(r.handle)
     return asObjectRecord<T>(r)
   }
-
-  allObjects(): ReadonlyArray<D3D9ObjectRecord> {
-    return [...this.objs.values()]
-  }
 }

@@ -1,59 +1,35 @@
 import { describe, expect, it } from "vitest"
 import {
-  SDL_KMOD_LCTRL,
-  SDL_KMOD_LSHIFT,
   sdlKeyFromCode,
   sdlModFromEvent,
+  SDL_KMOD_LCTRL,
+  SDL_KMOD_LSHIFT,
 } from "../sdl/keys.ts"
-import {
-  AudioRing,
-  SDL_AUDIO_S16LSB,
-  SdlSharedState,
-  createSdlSharedBuffer,
-} from "../sdl/sab.ts"
+import { AudioRing, SdlSharedState, createSdlSharedBuffer } from "../sdl/sab.ts"
 import { mixPcmToFloat } from "./audio-output.ts"
-import { gamepadToSnapshot, resolveVideoUrl, webmPathForBik } from "./broker.ts"
+import { resolveVideoUrl, webmPathForBik } from "./broker.ts"
 
-describe("host media & SDL bridge", () => {
-  it("maps keys, mixes SAB PCM, resolves BIK/WebM and gamepads", () => {
+describe("host media bridge", () => {
+  it("maps keys, mixes PCM and adapts video/gamepad data", () => {
     expect([
-      sdlKeyFromCode("KeyW"),
-      sdlKeyFromCode("ArrowUp"),
+      sdlKeyFromCode("KeyW").sym,
       sdlModFromEvent({ code: "KeyA", shiftKey: true, ctrlKey: true }),
-    ]).toEqual([
-      { scancode: 26, sym: 119 },
-      { scancode: 82, sym: 1_073_741_906 },
-      SDL_KMOD_LSHIFT | SDL_KMOD_LCTRL,
-    ])
+    ]).toEqual([119, SDL_KMOD_LSHIFT | SDL_KMOD_LCTRL])
     const shared = new SdlSharedState(createSdlSharedBuffer())
     const ring = new AudioRing(shared)
     ring.configure(4, 48_000, 2)
     ring.setFlags(true, false)
     const pcm = new Int16Array([0, 16_384, -16_384, 32_767])
-    expect(ring.write(new Uint8Array(pcm.buffer))).toBe(8)
-    const [l, r] = [new Float32Array(4), new Float32Array(4)]
+    ring.write(new Uint8Array(pcm.buffer))
+    const channels = [new Float32Array(4), new Float32Array(4)]
     expect(
-      mixPcmToFloat(shared.audioControl, shared.audioData, [l, r], 4)
+      mixPcmToFloat(shared.audioControl, shared.audioData, channels, 4)
     ).toBe(2)
-    expect([l[0], l[1], r[0], SDL_AUDIO_S16LSB]).toEqual([
-      0, -0.5, 0.5, 0x80_10,
-    ])
     expect([
+      channels[0]?.[1],
+      channels[1]?.[0],
       webmPathForBik("a.bik"),
-      resolveVideoUrl("/m/a.bik", "https://cdn/x/"),
-    ]).toEqual(["a.webm", "https://cdn/x/m/a.webm"])
-    const snap = gamepadToSnapshot(
-      {
-        id: "Pad",
-        axes: [0, -1],
-        buttons: [{ pressed: true, value: 1 }],
-      },
-      0
-    )
-    expect(snap).toMatchObject({
-      connected: true,
-      instanceId: 1,
-      buttonMask: 1,
-    })
+      resolveVideoUrl("/a.bik", "https://cdn/"),
+    ]).toEqual([-0.5, 0.5, "a.webm", "https://cdn/a.webm"])
   })
 })

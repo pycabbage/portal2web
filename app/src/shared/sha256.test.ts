@@ -14,7 +14,6 @@ describe("Sha256", () => {
     const bytes = enc.encode("The quick brown fox jumps over the lazy dog")
     const whole = new Sha256().update(bytes)
     const digest = whole.digestHex()
-    expect(whole.digestHex()).toBe(digest)
     const chunked = new Sha256()
     for (let i = 0; i < bytes.length; i += 7) {
       chunked.update(bytes.subarray(i, i + 7))

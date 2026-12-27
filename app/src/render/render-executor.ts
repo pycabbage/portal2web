@@ -6,7 +6,6 @@ import {
   GPU_COMMAND_DATA_BYTES,
   GPU_COMMAND_DATA_OFFSET,
   GPU_OP_CLEAR,
-  GPU_OP_COPY_BUFFER,
   GPU_OP_CREATE_BIND_GROUP,
   GPU_OP_CREATE_BUFFER,
   GPU_OP_CREATE_RENDER_PIPELINE,
@@ -14,17 +13,13 @@ import {
   GPU_OP_CREATE_SHADER_MODULE,
   GPU_OP_CREATE_TEXTURE,
   GPU_OP_DESTROY_RESOURCE,
-  GPU_OP_DRAW,
   GPU_OP_DRAW_PRIMITIVES,
-  GPU_OP_MAP_READBACK,
-  GPU_OP_ON_SUBMITTED_WORK_DONE,
   GPU_OP_PRESENT,
   GPU_OP_RESIZE,
   GPU_OP_WRITE_BUFFER,
   GPU_OP_WRITE_TEXTURE,
   GPU_SPACE_WASM_MEMORY,
   GpuCommandRingConsumer,
-  GpuCompletionTable,
   recordGpuPresentedFrame,
 } from "../shared/gpu-command"
 import type { GpuCommandDescriptor } from "../shared/gpu-command"
@@ -340,7 +335,6 @@ function makePerf(
 function createRingPump(
   consumer: GpuCommandRingConsumer,
   process: (d: GpuCommandDescriptor) => void,
-  hasPending: () => boolean,
   onError: (err: unknown) => void
 ) {
   let running = false
@@ -373,10 +367,6 @@ function createRingPump(
           }
         })
         if (!running) {
-          return
-        }
-        if (hasPending()) {
-          sched(0)
           return
         }
         if (n > 0) {
@@ -425,11 +415,6 @@ function createRingPump(
     },
   }
 }
-
-const DEMO_WGSL = `struct V{@location(0) p:vec2<f32>,@location(1) c:vec4<f32>}
-struct O{@builtin(position) p:vec4<f32>,@location(0) c:vec4<f32>}
-@vertex fn vs(i:V)->O{return O(vec4<f32>(i.p,0.,1.),i.c);}
-@fragment fn fs(i:O)->@location(0) vec4<f32>{return i.c;}`
 
 async function probeSabUpload(dev: GPUDevice): Promise<boolean> {
   let b: GPUBuffer | null = null
@@ -493,33 +478,6 @@ async function createWebGpuExecutor(
     const fmt = gpu.getPreferredCanvasFormat()
     const srgbFmt = srgbVariantOfFormat(fmt)
     const sabOk = await probeSabUpload(d)
-    const demoMod = d.createShaderModule({ code: DEMO_WGSL })
-    const demoDesc: GPURenderPipelineDescriptor = {
-      layout: "auto",
-      vertex: {
-        module: demoMod,
-        entryPoint: "vs",
-        buffers: [
-          {
-            arrayStride: 24,
-            attributes: [
-              { shaderLocation: 0, offset: 0, format: "float32x2" },
-              { shaderLocation: 1, offset: 8, format: "float32x4" },
-            ],
-          },
-        ],
-      },
-      fragment: {
-        module: demoMod,
-        entryPoint: "fs",
-        targets: [{ format: fmt }],
-      },
-      primitive: { topology: "triangle-list" },
-    }
-    const demoPipe =
-      typeof d.createRenderPipelineAsync === "function"
-        ? await d.createRenderPipelineAsync(demoDesc)
-        : d.createRenderPipeline(demoDesc)
     const rawCtx = opts.canvas.getContext("webgpu")
     if (!rawCtx) {
       d.destroy()
@@ -551,7 +509,6 @@ async function createWebGpuExecutor(
       curH
     )
     const consumer = new GpuCommandRingConsumer(opts.gpuCommands)
-    const doneTbl = new GpuCompletionTable(opts.gpuCommands)
     const bufs = new Map<number, GPUBuffer>()
     const texs = new Map<number, TexRec>()
     const mods = new Map<number, GPUShaderModule>()
@@ -561,7 +518,6 @@ async function createWebGpuExecutor(
     const maxBG = Math.max(1, d.limits.maxBindGroups || 4)
     const maxVB = Math.max(1, d.limits.maxVertexBuffers || 8)
     let wasmMem: WebAssembly.Memory | null = null
-    let pending = 0
     let enc: GPUCommandEncoder | null = null
     let fTex: GPUTexture | null = null
     let fView: GPUTextureView | null = null
@@ -577,16 +533,6 @@ async function createWebGpuExecutor(
       string,
       { t: GPUTexture; v: GPUTextureView; f: GPUTextureFormat }
     >()
-
-    const demoData = new Float32Array([
-      0, 0.55, 1, 0.42, 0.24, 1, -0.55, -0.45, 0.32, 0.78, 1, 1, 0.55, -0.45, 1,
-      0.82, 0.28, 1,
-    ])
-    const demoVb = d.createBuffer({
-      size: demoData.byteLength,
-      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-    })
-    d.queue.writeBuffer(demoVb, 0, demoData)
 
     function srcBytes(space: number, off: number, len: number): Uint8Array {
       if (len <= 0) {
@@ -818,19 +764,6 @@ async function createWebGpuExecutor(
       return { pass: p, w, h }
     }
 
-    function runAsync(slot: number, task: Promise<number>): void {
-      pending += 1
-      task
-        .then((n) => doneTbl.complete(slot, 0, n))
-        .catch((error: unknown) => {
-          doneTbl.fail(slot, 1)
-          onErr(error)
-        })
-        .finally(() => {
-          pending -= 1
-        })
-    }
-
     function process(c: GpuCommandDescriptor): void {
       switch (c.opcode) {
         case GPU_OP_RESIZE: {
@@ -907,21 +840,6 @@ async function createWebGpuExecutor(
             da !== undefined,
             cols.length > 0 ? cf : null
           )
-          break
-        }
-        case GPU_OP_DRAW: {
-          const { pass: p } = openPass(
-            {},
-            {
-              pipeline: demoPipe,
-              hasDepth: false,
-              colorFmt: fmt,
-              depthFmt: null,
-            }
-          )
-          p.setPipeline(demoPipe)
-          p.setVertexBuffer(0, bufs.get(c.handle) ?? demoVb)
-          p.draw(c.a > 0 ? c.a : 3)
           break
         }
         case GPU_OP_PRESENT:
@@ -1046,17 +964,6 @@ async function createWebGpuExecutor(
             },
             { width: w, height: h, depthOrArrayLayers: 1 }
           )
-          break
-        }
-        case GPU_OP_COPY_BUFFER: {
-          const s = req(bufs.get(c.handle), `copyBuffer: unknown ${c.handle}`)
-          const dst = req(bufs.get(c.b), `copyBuffer: unknown ${c.b}`)
-          if (c.a + c.d > s.size || c.c + c.d > dst.size) {
-            throw new RangeError("copyBuffer out of bounds")
-          }
-          const ce = d.createCommandEncoder()
-          ce.copyBufferToBuffer(s, c.a, dst, c.c, c.d)
-          d.queue.submit([ce.finish()])
           break
         }
         case GPU_OP_CREATE_SHADER_MODULE:
@@ -1285,46 +1192,13 @@ async function createWebGpuExecutor(
           samps.delete(c.handle)
           bgs.delete(c.handle)
           break
-        case GPU_OP_MAP_READBACK: {
-          const b = bufs.get(c.handle)
-          if (!b) {
-            doneTbl.fail(c.a, 2)
-            break
-          }
-          runAsync(
-            c.a,
-            b.mapAsync(GPUMapMode.READ, c.b, c.c).then(() => {
-              try {
-                const m = new Uint8Array(b.getMappedRange(c.b, c.c))
-                if (c.d + m.byteLength > GPU_COMMAND_DATA_BYTES) {
-                  throw new RangeError("readback exceeds arena")
-                }
-                new Uint8Array(
-                  opts.gpuCommands,
-                  GPU_COMMAND_DATA_OFFSET + c.d,
-                  m.byteLength
-                ).set(m)
-                return m.byteLength
-              } finally {
-                b.unmap()
-              }
-            })
-          )
-          break
-        }
-        case GPU_OP_ON_SUBMITTED_WORK_DONE:
-          runAsync(
-            c.a,
-            d.queue.onSubmittedWorkDone().then(() => 0)
-          )
-          break
         default:
           console.warn(`unknown gpu command opcode: ${c.opcode}`)
           break
       }
     }
 
-    const pump = createRingPump(consumer, process, () => pending > 0, onErr)
+    const pump = createRingPump(consumer, process, onErr)
     return {
       backend: "webgpu",
       deviceLabel: label,
@@ -1347,7 +1221,6 @@ async function createWebGpuExecutor(
           e.t.destroy()
         }
         dTex?.destroy()
-        demoVb.destroy()
         try {
           ctx.unconfigure()
           d.destroy()
@@ -1378,16 +1251,10 @@ function createFallbackExecutor(opts: RenderExecutorOptions): RenderExecutor {
   const onErr =
     opts.onError ?? ((e: unknown) => console.error("render error:", e))
   const perfFrame = makePerf(opts.onPerf, backend, null, "n/a", w, h)
-  const doneTbl = new GpuCompletionTable(opts.gpuCommands)
   const pump = createRingPump(
     new GpuCommandRingConsumer(opts.gpuCommands),
     (c) => {
-      if (
-        c.opcode === GPU_OP_MAP_READBACK ||
-        c.opcode === GPU_OP_ON_SUBMITTED_WORK_DONE
-      ) {
-        doneTbl.fail(c.a, 2)
-      } else if (ctx && c.opcode === GPU_OP_RESIZE) {
+      if (ctx && c.opcode === GPU_OP_RESIZE) {
         w = Math.max(1, c.a | 0)
         h = Math.max(1, c.b | 0)
         opts.canvas.width = w
@@ -1401,7 +1268,6 @@ function createFallbackExecutor(opts: RenderExecutorOptions): RenderExecutor {
         recordGpuPresentedFrame(opts.gpuCommands, c.a)
       }
     },
-    () => false,
     onErr
   )
   return {

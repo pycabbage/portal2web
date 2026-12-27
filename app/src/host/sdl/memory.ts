@@ -108,7 +108,7 @@ export class WasmMemory {
     this.at(p, 1)
     const s = this.bytes.subarray(p, Math.min(this.byteLength, p + max))
     const nul = s.indexOf(0)
-    return dec.decode(nul === -1 ? s : s.subarray(0, nul))
+    return dec.decode(nul === -1 ? s.slice() : s.slice(0, nul))
   }
 
   writeCString(p: number, val: string, max = 4096): number {
@@ -124,21 +124,14 @@ export class WasmMemory {
   }
 }
 
-export interface BumpAllocator extends HostAllocator {
-  readonly allocations: Map<number, number>
-  reset(): void
-}
-
 export function createBumpAllocator(
   memory: WasmMemory,
   start: number,
   size: number
-): BumpAllocator {
+): HostAllocator {
   let off = start
   const end = start + size
-  const allocations = new Map<number, number>()
   return {
-    allocations,
     alloc(req) {
       const sz = (Math.max(1, req) + 7) & ~7
       const ptr = (off + 7) & ~7
@@ -146,16 +139,9 @@ export function createBumpAllocator(
         throw new RangeError("host bump allocator OOM")
       }
       off = ptr + sz
-      allocations.set(ptr, req)
       return ptr
     },
-    free: (p) => {
-      allocations.delete(p)
-    },
-    reset: () => {
-      off = start
-      allocations.clear()
-    },
+    free() {},
   }
 }
 

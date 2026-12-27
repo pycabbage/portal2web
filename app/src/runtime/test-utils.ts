@@ -1,7 +1,7 @@
 import { sha256Hex } from "../shared/sha256.ts"
 import { parseManifest } from "../shared/manifest.ts"
-import { WasmMemory } from "../host/sdl/memory.ts"
 import type { HostCdeclFunction, HostImportContext } from "./wasm-imports.ts"
+import { createHostImportContext } from "./wasm-imports.ts"
 import type { WasmAssetSource } from "./wasm-loader.ts"
 
 const enc = new TextEncoder()
@@ -226,20 +226,7 @@ export function makeHostCtx(
   memory: WebAssembly.Memory,
   clockNs: (clockId: number) => bigint = () => 0n
 ): HostImportContext {
-  const view = new WasmMemory(memory)
-  return {
-    memory,
-    view,
-    readArg: (esp, i) => view.u32(esp + 4 + i * 4),
-    readU32: (p) => view.u32(p),
-    writeU32: (p, v) => view.setU32(p, v),
-    readU64: (p) => BigInt(view.u32(p)) | (BigInt(view.u32(p + 4)) << 32n),
-    writeU64: (p, v) => {
-      view.setU32(p, Number(v & 0xff_ff_ff_ffn))
-      view.setU32(p + 4, Number((v >> 32n) & 0xff_ff_ff_ffn))
-    },
-    clockNs,
-  }
+  return createHostImportContext(memory, clockNs)
 }
 
 export function callShim(

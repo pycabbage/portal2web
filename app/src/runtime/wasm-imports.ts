@@ -15,13 +15,10 @@ export type HostCdeclFunction = (
 export type HostDirectFunction = (...args: Array<number>) => number | void
 
 export interface HostImportContext {
-  readonly memory: WebAssembly.Memory
   readonly view: WasmMemory
   readonly readArg: (esp: number, index: number) => number
   readonly readU32: (ptr: number) => number
   readonly writeU32: (ptr: number, value: number) => void
-  readonly readU64: (ptr: number) => bigint
-  readonly writeU64: (ptr: number, value: bigint) => void
   readonly clockNs: (clockId: number) => bigint
 }
 
@@ -44,6 +41,13 @@ export interface WasmImportPlan {
   readonly unresolved: ReadonlyArray<UnresolvedWasmImport>
 }
 
+export interface HostImportBindings {
+  readonly sdlImports?: Readonly<Record<string, HostDirectFunction>>
+  readonly steamImports?: Readonly<Record<string, HostDirectFunction>>
+  readonly hostFunctions?: Readonly<Record<string, HostCdeclFunction>>
+  readonly hostAllocator?: HostAllocator
+}
+
 export class UnresolvedWasmImportsError extends Error {
   readonly unresolved: ReadonlyArray<UnresolvedWasmImport>
   constructor(unresolved: ReadonlyArray<UnresolvedWasmImport>) {
@@ -56,20 +60,30 @@ export class UnresolvedWasmImportsError extends Error {
   }
 }
 
-export interface WasmImportResolverOptions {
+export interface WasmImportResolverOptions extends HostImportBindings {
   readonly runtimeExportNames?: ReadonlySet<string>
-  readonly sdlImports?: Readonly<Record<string, HostDirectFunction>>
-  readonly steamImports?: Readonly<Record<string, HostDirectFunction>>
-  readonly hostFunctions?: Readonly<Record<string, HostCdeclFunction>>
   readonly unresolvedPolicy?: "error" | "stub"
   readonly onUnresolvedCall?: (item: UnresolvedWasmImport) => void
   readonly clockNs?: (clockId: number) => bigint
   readonly defaultStackSize?: number
-  readonly hostAllocator?: HostAllocator
 }
 
 type Ctx = HostImportContext
 type Fn = HostCdeclFunction
+
+export function createHostImportContext(
+  memory: WebAssembly.Memory,
+  clockNs: (clockId: number) => bigint = defaultClockNs
+): HostImportContext {
+  const view = new WasmMemory(memory)
+  return {
+    view,
+    readArg: (esp, i) => view.u32((esp + 4 + i * 4) >>> 0),
+    readU32: (p) => view.u32(p),
+    writeU32: (p, v) => view.setU32(p, v),
+    clockNs,
+  }
+}
 
 const [dec, enc] = [new TextDecoder(), new TextEncoder()]
 const SYSCONF: Readonly<Record<number, number>> = {
@@ -105,7 +119,7 @@ function slen(b: Uint8Array, p: number, max = b.byteLength): number {
 }
 function rstr(b: Uint8Array, p: number): string {
   const n = slen(b, p)
-  return n ? dec.decode(b.subarray(p >>> 0, (p >>> 0) + n)) : ""
+  return n ? dec.decode(b.slice(p >>> 0, (p >>> 0) + n)) : ""
 }
 function wstr(b: Uint8Array, d: number, s: string): number {
   const [q, raw] = [d >>> 0, enc.encode(s)]
@@ -532,33 +546,32 @@ export class WasmImportResolver {
     for (const { module: mod, name, kind } of WebAssembly.Module.imports(
       module
     )) {
-      if (kind === "memory" && mod === "env" && name === "memory") {
-        bindings.push({ module: mod, name, kind: "memory" })
-      } else if (kind !== "function") {
-        unresolved.push({ module: mod, name, kind })
-      } else if (rtNames.has(name)) {
-        bindings.push({ module: mod, name, kind: "runtime" })
-      } else if (hostFns[name]) {
-        bindings.push({
-          module: mod,
-          name,
-          kind: "host",
-          handler: hostFns[name],
-        })
-      } else if (o.sdlImports?.[name] || o.steamImports?.[name]) {
-        const sdl = o.sdlImports?.[name]
-        const fn = sdl ?? o.steamImports?.[name]
-        if (fn) {
-          bindings.push({
-            module: mod,
-            name,
-            kind: sdl ? "sdl" : "steam",
-            handler: wrapDirect(name, fn),
-          })
-        }
+      const sdl = o.sdlImports?.[name]
+      const steam = o.steamImports?.[name]
+      const fn = hostFns[name]
+      const direct = sdl ?? steam
+      const binding: WasmImportBinding | undefined =
+        kind === "memory" && mod === "env" && name === "memory"
+          ? { module: mod, name, kind: "memory" }
+          : kind !== "function"
+            ? undefined
+            : rtNames.has(name)
+              ? { module: mod, name, kind: "runtime" }
+              : fn
+                ? { module: mod, name, kind: "host", handler: fn }
+                : direct
+                  ? {
+                      module: mod,
+                      name,
+                      kind: sdl ? "sdl" : "steam",
+                      handler: wrapDirect(name, direct),
+                    }
+                  : undefined
+      if (binding) {
+        bindings.push(binding)
       } else {
         unresolved.push({ module: mod, name, kind })
-        if (policy === "stub") {
+        if (kind === "function" && policy === "stub") {
           bindings.push({ module: mod, name, kind: "stub" })
         }
       }
@@ -584,20 +597,10 @@ export class WasmImportResolver {
     if (!isSharedArrayBuffer(memory.buffer)) {
       throw new Error("wasm loader requires a shared WebAssembly.Memory")
     }
-    const view = new WasmMemory(memory)
-    const ctx: Ctx = {
+    const ctx: Ctx = createHostImportContext(
       memory,
-      view,
-      readArg: (esp, i) => view.u32((esp + 4 + i * 4) >>> 0),
-      readU32: (p) => view.u32(p),
-      writeU32: (p, v) => view.setU32(p, v),
-      readU64: (p) => BigInt(view.u32(p)) | (BigInt(view.u32(p + 4)) << 32n),
-      writeU64: (p, v) => {
-        view.setU32(p, Number(v & 0xff_ff_ff_ffn))
-        view.setU32(p + 4, Number((v >> 32n) & 0xff_ff_ff_ffn))
-      },
-      clockNs: this.opts.clockNs ?? defaultClockNs,
-    }
+      this.opts.clockNs ?? defaultClockNs
+    )
     const result: Record<string, Record<string, WebAssembly.ImportValue>> = {}
     for (const b of plan.bindings) {
       const target = (result[b.module] ??= {})

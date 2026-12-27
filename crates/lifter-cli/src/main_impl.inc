@@ -385,6 +385,7 @@ fn write_outputs(
     wasm_out: &PathBuf,
 ) -> CliRes<(usize, Option<String>)> {
     let (wasm, _wat) = emit_module_with_config(loaded, prog, cfg)?;
+    if let Some(d) = wasm_out.parent() { std::fs::create_dir_all(d)?; }
     std::fs::write(wasm_out, &wasm)?;
     let mut image_file = None;
     if matches!(cfg.data_init, DataInitMode::HostImageOnce) {
@@ -647,6 +648,7 @@ fn do_lift(
     );
     let mut meta = Value::Object(m);
     add_extern_range(&mut meta, cfg);
+    if let Some(d) = meta_out.parent() { std::fs::create_dir_all(d)?; }
     std::fs::write(meta_out, serde_json::to_string_pretty(&meta)?)?;
     println!(
         concat!(
@@ -788,6 +790,7 @@ fn do_lift_linked(
     ]);
     let mut meta = Value::Object(m);
     add_extern_range(&mut meta, cfg);
+    if let Some(d) = meta_out.parent() { std::fs::create_dir_all(d)?; }
     std::fs::write(meta_out, serde_json::to_string_pretty(&meta)?)?;
     println!(
         concat!(

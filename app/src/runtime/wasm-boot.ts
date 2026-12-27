@@ -20,18 +20,13 @@ import {
   resolveManifestMemoryConfig,
   selectTargetEntries,
 } from "./multi-module.ts"
-import type { NormalizedLinkedModule } from "./multi-module.ts"
 import { compileWasmInput } from "./wasm-helpers.ts"
 import {
   WasmModuleLoader,
   compileWasmOnce,
   SharedMemoryImageWriter,
 } from "./wasm-loader.ts"
-import type {
-  LoadedMemoryImage,
-  LoadedWasmModule,
-  WasmAssetSource,
-} from "./wasm-loader.ts"
+import type { LoadedWasmModule, WasmAssetSource } from "./wasm-loader.ts"
 import {
   WasmImportResolver,
   createSharedAtomicHostAllocator,
@@ -90,16 +85,12 @@ export interface WasmRuntimeBootResult {
   readonly targetModules: ReadonlyArray<LoadedWasmModule>
   readonly importPlans: ReadonlyArray<WasmImportPlan>
   readonly unresolvedImports: ReadonlyArray<UnresolvedWasmImport>
-  readonly memoryImages: ReadonlyArray<LoadedMemoryImage>
-  readonly linkedModules: ReadonlyArray<NormalizedLinkedModule>
   readonly init: TargetOnceInitResult | null
-  readonly bootEvents: ReadonlyArray<string>
 }
 
 export async function bootWasmFromManifest(
   o: WasmBootOptions
 ): Promise<WasmRuntimeBootResult> {
-  const bootEvents: Array<string> = []
   const loader = o.loader ?? new WasmModuleLoader(o.assetFS)
   const runtimeId = o.runtimeModuleId ?? "runtime-threads"
   const rtEntry =
@@ -114,10 +105,7 @@ export async function bootWasmFromManifest(
       targetModules: [],
       importPlans: [],
       unresolvedImports: [],
-      memoryImages: [],
-      linkedModules: [],
       init: null,
-      bootEvents: ["empty-manifest"],
     }
   }
   if (!o.runtimeWasm && !rtEntry) {
@@ -136,16 +124,12 @@ export async function bootWasmFromManifest(
     staticImageBytes: memCfg.staticImageBytes,
     hostHeapBytes: o.hostHeapBytes ?? 1024 * 1024,
   })
-  bootEvents.push("memory-created")
 
   const writer = new SharedMemoryImageWriter(layout)
-  const memoryImages: Array<LoadedMemoryImage> = []
   for (const e of targets) {
     if (e.dataInit === "host-image-once") {
       const img = await loader.loadMemoryImage(e)
       writer.write(img)
-      memoryImages.push(img)
-      bootEvents.push(`memory-image:${e.id}`)
     }
   }
 
@@ -157,13 +141,9 @@ export async function bootWasmFromManifest(
   if (!rtMod) {
     throw new Error("runtime module missing")
   }
-  if (!o.runtimeWasm && rtEntry) {
-    bootEvents.push(`compiled:${rtEntry.id}`)
-  }
   const targetModules: Array<LoadedWasmModule> = []
   for (const e of targets) {
     targetModules.push(await loader.loadModule(e))
-    bootEvents.push(`compiled:${e.id}`)
   }
 
   let { sdlImports, steamImports, hostFunctions, sdlShared } = o
@@ -197,7 +177,6 @@ export async function bootWasmFromManifest(
     hostAllocator: hostAlloc,
   })
   const importPlans = targetModules.map((l) => resolver.plan(l.module))
-  bootEvents.push("imports-resolved")
 
   const [primary, primaryPlan] = [targetModules[0], importPlans[0]]
   if (!primary || !primaryPlan) {
@@ -237,7 +216,6 @@ export async function bootWasmFromManifest(
       o.liftedEntryExportName ?? primary.entry.entryExport ?? "run",
     memoryInitExport: primary.entry.memoryInitExport ?? "__init_memory_once",
     ctorsExport: primary.entry.ctorsExport,
-    targetBoot: "deferred",
     earlyMemoryInit: primary.entry.dataInit === "passive-once",
     sdlShared,
     workerHostStubSymbols: [
@@ -252,17 +230,11 @@ export async function bootWasmFromManifest(
       ]),
     ],
   })
-  bootEvents.push("target-instantiated")
-
   if ((o.poolSize ?? 0) > 0 && o.startPool !== false) {
     await host.startPool()
-    bootEvents.push("pool-warmed")
   }
   const init =
     o.callInitializeTargetOnce === false ? null : host.initializeTargetOnce()
-  if (init) {
-    bootEvents.push("target-init-once")
-  }
   return {
     status: "ready",
     host,
@@ -270,9 +242,6 @@ export async function bootWasmFromManifest(
     targetModules,
     importPlans,
     unresolvedImports: importPlans.flatMap((p) => [...p.unresolved]),
-    memoryImages,
-    linkedModules: norm.flatMap((t) => t.modules),
     init,
-    bootEvents,
   }
 }

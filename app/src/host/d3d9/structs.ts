@@ -215,15 +215,6 @@ export interface D3DDisplayMode {
   readonly format: number
 }
 
-export function readDisplayMode(mem: WasmMemory, ptr: number): D3DDisplayMode {
-  const [width = 0, height = 0, refreshRate = 0, format = 0] = rdU32s(
-    mem,
-    ptr,
-    4
-  )
-  return { width, height, refreshRate, format }
-}
-
 export function writeDisplayMode(
   mem: WasmMemory,
   ptr: number,

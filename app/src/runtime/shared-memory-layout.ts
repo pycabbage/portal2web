@@ -1,3 +1,4 @@
+import { tlsSignature } from "../shared/manifest.ts"
 import type { AssetManifest, WasmTlsModuleEntry } from "../shared/manifest.ts"
 import {
   ConfigField as C,
@@ -26,16 +27,18 @@ export interface TlsModuleSpec {
 }
 
 export interface TlsLayout {
-  readonly modules: ReadonlyArray<{
-    readonly index: number
-    readonly align: number
-    readonly tdataSize: number
-    readonly tbssSize: number
-    readonly tpoff: number
-  }>
+  readonly modules: ReadonlyArray<TlsModuleLayout>
   readonly totalModulesBytes: number
   readonly slotStride: number
   readonly slotAlign: number
+}
+
+interface TlsModuleLayout {
+  readonly index: number
+  readonly align: number
+  readonly tdataSize: number
+  readonly tbssSize: number
+  readonly tpoff: number
 }
 
 export interface LayoutSizingOptions {
@@ -44,7 +47,6 @@ export interface LayoutSizingOptions {
   readonly serviceStackSize?: number
   readonly tlsModules?: ReadonlyArray<TlsModuleSpec>
   readonly userAreaSize?: number
-  readonly heapBytes?: number
   readonly layoutBase?: number
   readonly maxMemoryBytes?: number
   readonly initialPages?: number
@@ -52,10 +54,6 @@ export interface LayoutSizingOptions {
   readonly jobQueueCapacity?: number
   readonly staticImageBytes?: number
   readonly hostHeapBytes?: number
-}
-
-export interface SharedRuntimeLayoutOptions extends LayoutSizingOptions {
-  readonly poolSize: number
 }
 
 export interface SharedRuntimeLayout {
@@ -107,13 +105,7 @@ export function computeTlsLayout(
   specs: ReadonlyArray<TlsModuleSpec>,
   slotAlign = 64
 ): TlsLayout {
-  const modules: Array<{
-    readonly index: number
-    readonly align: number
-    readonly tdataSize: number
-    readonly tbssSize: number
-    readonly tpoff: number
-  }> = []
+  const modules: Array<TlsModuleLayout> = []
   let cursor = 0
   for (let i = specs.length - 1; i >= 0; i -= 1) {
     const s = specs[i]
@@ -151,17 +143,6 @@ function decodeHex(hex: string): Uint8Array {
   )
 }
 
-function tlsSig(t: WasmTlsModuleEntry): string {
-  return [
-    t.moduleId,
-    t.tpOffset,
-    t.tdata ?? "",
-    t.tdataSize ?? "",
-    t.tbssSize ?? "",
-    t.align ?? "",
-  ].join("|")
-}
-
 export function tlsModulesFromManifest(
   manifest: AssetManifest
 ): ReadonlyArray<TlsModuleSpec> {
@@ -172,16 +153,16 @@ export function tlsModulesFromManifest(
       legacy.push(e.tls)
     }
     for (const t of e.tlsModules ?? []) {
-      ext.set(tlsSig(t), t)
+      ext.set(tlsSignature(t, false), t)
     }
     for (const m of e.modules ?? []) {
       if (m.tls) {
-        ext.set(tlsSig(m.tls), m.tls)
+        ext.set(tlsSignature(m.tls, false), m.tls)
       }
     }
   }
   for (const t of manifest.tlsModules ?? []) {
-    ext.set(tlsSig(t), t)
+    ext.set(tlsSignature(t, false), t)
   }
   const items = [
     ...legacy.map((tls) => ({ tls, leg: true })),
@@ -198,7 +179,7 @@ export function tlsModulesFromManifest(
       throw new Error(`invalid tls module ${tls.moduleId}`)
     }
     maxId = Math.max(maxId, tls.moduleId)
-    const [sig, prev] = [tlsSig(tls), sigById.get(tls.moduleId)]
+    const [sig, prev] = [tlsSignature(tls, false), sigById.get(tls.moduleId)]
     if (prev !== undefined) {
       if (leg || prev !== sig) {
         throw new Error(`duplicate tls.moduleId ${tls.moduleId}`)
@@ -258,7 +239,7 @@ export function tlsModulesFromManifest(
 }
 
 export function createSharedRuntimeLayout(
-  o: SharedRuntimeLayoutOptions
+  o: LayoutSizingOptions & { readonly poolSize: number }
 ): SharedRuntimeLayout {
   const { poolSize } = o
   const maxThreads = o.maxThreads ?? 16
@@ -289,7 +270,7 @@ export function createSharedRuntimeLayout(
 
   const tlsModules = o.tlsModules ?? []
   const tlsLayout = computeTlsLayout(tlsModules)
-  const userSize = alignUp(o.userAreaSize ?? o.heapBytes ?? 256 * 1024, 64)
+  const userSize = alignUp(o.userAreaSize ?? 256 * 1024, 64)
   const staticImageBytes = alignUp(o.staticImageBytes ?? 0, 1)
   const layoutBase = alignUp(o.layoutBase ?? DEFAULT_LAYOUT_BASE, 4096)
   if (staticImageBytes > layoutBase) {

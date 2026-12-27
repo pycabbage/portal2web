@@ -99,7 +99,6 @@ export class WasmModuleLoader {
   private readonly compile: (b: Uint8Array) => Promise<WebAssembly.Module>
   private readonly mods = new Map<string, Promise<LoadedWasmModule>>()
   private readonly imgs = new Map<string, Promise<LoadedMemoryImage>>()
-  readonly stats = { modulesCompiled: 0, memoryImagesLoaded: 0 }
 
   constructor(src: WasmAssetSource, opts: WasmCompileOptions = {}) {
     this.src = src
@@ -142,7 +141,6 @@ export class WasmModuleLoader {
         this.src.wasmSize(entry.id)
       )
       const module = await this.compile(bytes)
-      this.stats.modulesCompiled += 1
       return {
         entry,
         module,
@@ -175,7 +173,6 @@ export class WasmModuleLoader {
           },
           this.src.memoryImageSize?.(entry.id)
         )
-        this.stats.memoryImagesLoaded += 1
         return { entry, bytes, offset: img.offset ?? 0, sha256: img.sha256 }
       }
     )

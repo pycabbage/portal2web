@@ -8,7 +8,6 @@ import type { ManifestIndex, ManifestObject } from "../shared/manifest"
 import {
   BOOT_STATE_ERROR,
   BOOT_STATE_READY,
-  isHigherPriority,
   priorityRank,
   READ_ERROR_BAD_REQUEST,
   READ_ERROR_DOWNLOAD_FAILED,
@@ -26,10 +25,10 @@ import type {
   WorkerInitConfig,
 } from "../shared/protocol"
 import { Sha256 } from "../shared/sha256"
+import { errorMessage as errMsg } from "../runtime/wasm-helpers"
 import { OpfsAssetCache } from "./opfs-cache"
 
 const [STATS_MS, MAX_RETRIES, RETRY_BASE, RETRY_MAX] = [250, 4, 250, 5000]
-const EMPTY_QUEUED = { onDemand: 0, boot: 0, background: 0 }
 type Entry = Pick<ManifestObject, "sha256" | "size" | "key">
 type Waiter = readonly [() => void, (err: Error) => void]
 interface Task {
@@ -52,10 +51,6 @@ let bootError: string | null = null
 const tasks = new Map<string, Task>()
 const completed = new Set<string>()
 const pendingReads: Array<GamePortToAssetMessage> = []
-
-function errMsg(e: unknown): string {
-  return e instanceof Error ? e.message : String(e)
-}
 
 function sendGame(msg: AssetPortToGameMessage): void {
   assetPort?.postMessage(msg)
@@ -156,7 +151,7 @@ function enqueue(entry: Entry, priority: FetchPriority): Promise<void> {
   if (!task) {
     task = { entry, priority, waiters: [], active: false }
     tasks.set(entry.sha256, task)
-  } else if (isHigherPriority(priority, task.priority)) {
+  } else if (priorityRank(priority) < priorityRank(task.priority)) {
     task.priority = priority
   }
   const p = new Promise<void>((res, rej) => {
@@ -236,14 +231,6 @@ function emitStats(g: number): void {
     backgroundCompleted: done - critDone,
     bytesTotal,
     bytesCompleted: bytesDone,
-    bytesInFlight: 0,
-    cacheHits: 0,
-    onDemandReads: 0,
-    active: [],
-    failed: [],
-    queued: EMPTY_QUEUED,
-    storageUsageBytes: 0,
-    storageQuotaBytes: 0,
     updatedAt: Date.now(),
   }
   postMessage({ type: "stats", stats })
@@ -286,7 +273,6 @@ async function initService(g: number, cfg: WorkerInitConfig): Promise<void> {
   ]
   readyShas.forEach((sha) => completed.add(sha))
   sendGame({ type: "manifest", manifest, readyShas })
-  postMessage({ type: "ready", release: manifest.release })
   pendingReads.splice(0).forEach((m) => {
     void processRead(m)
   })

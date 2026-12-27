@@ -127,6 +127,13 @@ export class SdlShim {
       )
       return 0
     }
+    function displayMode(_i = 0, mp = 0): number {
+      return writeMode(mp)
+    }
+    function initSubsystem(f = 0): number {
+      subMask |= f
+      return 0
+    }
     function poll(p = 0): number {
       let ev = shared.popEvent()
       while (ev && queue.length < 512) {
@@ -216,8 +223,8 @@ export class SdlShim {
         }
       },
       SDL_GetWindowDisplayMode: (_p = 0, mp = 0) => writeMode(mp),
-      SDL_GetDesktopDisplayMode: (_i = 0, mp = 0) => writeMode(mp),
-      SDL_GetCurrentDisplayMode: (_i = 0, mp = 0) => writeMode(mp),
+      SDL_GetDesktopDisplayMode: displayMode,
+      SDL_GetCurrentDisplayMode: displayMode,
       SDL_GetDisplayMode: (_i = 0, mi = 0, mp = 0) =>
         mi === 0 ? writeMode(mp) : -1,
       SDL_GetClosestDisplayMode: (_i = 0, _mp = 0, cp = 0) =>
@@ -268,14 +275,8 @@ export class SdlShim {
       },
       SDL_GetCurrentVideoDriver: () => strPtr("portal2web"),
       SDL_GetError: () => errPtr,
-      SDL_Init: (f = 0) => {
-        subMask |= f
-        return 0
-      },
-      SDL_InitSubSystem: (f = 0) => {
-        subMask |= f
-        return 0
-      },
+      SDL_Init: initSubsystem,
+      SDL_InitSubSystem: initSubsystem,
       SDL_QuitSubSystem: (f = 0) => {
         subMask &= ~f
       },

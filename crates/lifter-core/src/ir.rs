@@ -171,7 +171,8 @@ pub enum SseOp {
     Ucomi { double: bool, a: SseVal, b: SseVal },
     Movmsk { double: bool, dst: RegRef, src: u8 },
     Shuffle { mask: [u8; 16], dst: u8, src: SseVal },
-    MovLane { high: bool, load: bool, xmm: u8, mem: Mem } });
+    MovLane { high: bool, load: bool, xmm: u8, mem: Mem },
+    Recip { dst: u8, src: SseVal, scalar: bool, rsqrt: bool } });
 
 ir_enum!([Debug, Clone]
 pub enum X87Op {
@@ -221,8 +222,7 @@ pub enum Op {
     Bswap { dst: Reg32 },
     StringOp { kind: StrKind, width: u8, rep: bool },
     SetDf(bool),
-    Cpuid,
-    Rdtsc,
+    Cpuid, Rdtsc, Rdrand { dst: RegRef },
     BitScan { width: u8, reverse: bool, dst: RegRef, src: Val },
     DoubleShift { width: u8, left: bool, dst: Val, src: RegRef, count: Val },
     X87(X87Op),

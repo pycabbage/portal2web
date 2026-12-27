@@ -38,7 +38,7 @@ const SPEC =
   "861165636,DXT3,bc2-rgba-unorm,20,0,9;877942852,DXT4,bc3-rgba-unorm,18,0,9;" +
   "894720068,DXT5,bc3-rgba-unorm,18,0,9"
 
-const WGPU_SET = new Set<GPUTextureFormat>([
+const WGPU_FORMATS: ReadonlyArray<GPUTextureFormat> = [
   "rgba8unorm",
   "bgra8unorm",
   "r8unorm",
@@ -57,15 +57,10 @@ const WGPU_SET = new Set<GPUTextureFormat>([
   "bc1-rgba-unorm",
   "bc2-rgba-unorm",
   "bc3-rgba-unorm",
-])
+]
 
 function toWgpu(s: string): GPUTextureFormat | null {
-  for (const f of WGPU_SET) {
-    if (f === s) {
-      return f
-    }
-  }
-  return null
+  return WGPU_FORMATS.find((format) => format === s) ?? null
 }
 
 const TABLE: Record<number, D3D9FormatInfo> = {}

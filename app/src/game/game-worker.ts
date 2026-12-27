@@ -26,10 +26,13 @@ import { browserWorkerAdapter } from "../runtime/browser-adapter"
 import { bootWasmFromManifest } from "../runtime/wasm-boot"
 import type { WasmRuntimeBootResult } from "../runtime/wasm-boot"
 import { WorkerAssetFS } from "./asset-fs"
+import { errorMessage as errMsg } from "../runtime/wasm-helpers"
+import {
+  createRealHostBridge,
+  probeRealInterfaces,
+  REAL_RELEASE,
+} from "../../real-bridge.ts"
 
-function errMsg(e: unknown): string {
-  return e instanceof Error ? e.message : String(e)
-}
 function post(m: GameWorkerToMainMessage): void {
   postMessage(m)
 }
@@ -61,7 +64,9 @@ async function bootWasm(
     (e) => e.role !== "runtime" && e.id !== "runtime-threads"
   ).length
   const poolSize = targets
-    ? Math.max(1, Math.min(4, (navigator.hardwareConcurrency ?? 4) - 2))
+    ? mf.release === REAL_RELEASE
+      ? 0
+      : Math.max(1, Math.min(4, (navigator.hardwareConcurrency ?? 4) - 2))
     : 0
   const curD3d9 = d3d9Buf ?? createD3D9SharedBuffer()
   d3d9Buf = curD3d9
@@ -88,6 +93,8 @@ async function bootWasm(
     d3d9Width: frameW,
     d3d9Height: frameH,
     d3d9FixtureShaders: fixtureShaders,
+    hostHeapBytes: 64 * 1024 * 1024,
+    unresolvedPolicy: "stub",
     hostImportFactory: ({ memory, allocator }) => {
       const view = new WasmMemory(memory)
       d3d9 = new D3D9Shim({
@@ -99,7 +106,7 @@ async function bootWasm(
         width: frameW,
         height: frameH,
       })
-      const hostFunctions = d3d9.toCdeclHostImports()
+      const hostFunctions = createRealHostBridge({ view, allocator, d3d9 })
       return sdl && sdlBuf
         ? {
             sdlImports: new SdlShim({ memory: view, shared: sdl, allocator })
@@ -113,6 +120,10 @@ async function bootWasm(
   })
   if (boot.status === "ready" && boot.layout) {
     post({ type: "wasmMemory", memory: boot.layout.memory })
+    if (mf.release === REAL_RELEASE && boot.host) {
+      const probed = probeRealInterfaces(boot.host, boot.layout)
+      return `wasm=ready targets=${boot.targetModules.length} ${probed}`
+    }
     return `wasm=ready targets=${boot.targetModules.length}`
   }
   return "wasm=empty"
@@ -132,7 +143,9 @@ async function bootGame(): Promise<void> {
       if (boot.host.workerErrors.length > 0) {
         throw new Error(boot.host.workerErrors.map((e) => e.message).join("; "))
       }
-      extra = ` autorun=ok eax=${res.eax} presented=${d3d9?.sharedState?.presentedFrames ?? 0}`
+      extra = ` autorun=ok eax=${res.eax} presented=${
+        d3d9?.sharedState?.presentedFrames ?? 0
+      }`
     }
     if (boot?.status !== "ready") {
       rec?.recordClear(0x1a_2b_4a_ff)
@@ -186,11 +199,8 @@ addEventListener("message", (event: MessageEvent<ToGameWorkerMessage>) => {
     frameH = Math.max(1, m.height || 720)
     sdl?.publishDisplay({ width: m.width, height: m.height })
     rec?.recordResize(m.width, m.height)
-  } else if (m.type === "probeAsset" || m.type === "probeOnDemand") {
-    const target =
-      m.type === "probeOnDemand"
-        ? (fs?.findSmallestBackgroundAsset() ?? "")
-        : m.logicalPath
+  } else if (m.type === "probeOnDemand") {
+    const target = fs?.findSmallestBackgroundAsset() ?? ""
     try {
       if (!fs || !target) {
         throw new Error("no asset")
@@ -204,7 +214,6 @@ addEventListener("message", (event: MessageEvent<ToGameWorkerMessage>) => {
         type: "probeResult",
         logicalPath: target,
         bytes: bytes.byteLength,
-        elapsedMs: 0,
         preview: new TextDecoder().decode(bytes),
       })
     } catch (error) {
@@ -212,7 +221,6 @@ addEventListener("message", (event: MessageEvent<ToGameWorkerMessage>) => {
         type: "probeResult",
         logicalPath: target,
         bytes: 0,
-        elapsedMs: 0,
         preview: "",
         error: errMsg(error),
       })

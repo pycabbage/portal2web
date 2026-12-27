@@ -409,7 +409,6 @@ impl<'a> Emit<'a> {
         ops!(self, gg!(ESP), Call(call), ls!(tmp));
         seq!(self; ea(pop), l2g(tmp, EAX));
     }
-    fn ldu(&mut self, l: u32) { ops!(self, lg!(l), I64ExtendI32U); }
     fn sext64(&mut self, l: u32, width: u8) {
         seq!(self; lg(l));
         if width < 4 { self.sext(bits_of(width) as u8); }
@@ -793,6 +792,21 @@ impl<'a> Emit<'a> {
                              else { F32x4ReplaceLane(0) });
                     seq!(self; xset(dst));
                 }
+            }
+            SseOp::Recip { dst, src, scalar, rsqrt } => {
+                if scalar {
+                    seq!(self; xget(dst));
+                    ops!(self, ic!(0x3f800000), F32ReinterpretI32);
+                    seq!(self; sfloat(src, false));
+                    if rsqrt { self.ins(F32Sqrt); }
+                    ops!(self, F32Div, F32x4ReplaceLane(0));
+                } else {
+                    ops!(self, V128Const(0x3f8000003f8000003f8000003f800000));
+                    seq!(self; xval(src, 16));
+                    if rsqrt { self.ins(F32x4Sqrt); }
+                    ops!(self, F32x4Div);
+                }
+                seq!(self; xset(dst));
             }
             SseOp::Int { kind, lane, dst, src } => {
                 use SseIntKind::*;
@@ -1753,6 +1767,11 @@ impl<'a> Emit<'a> {
             Op::SetDf(d) => ops!(self, ic!(*d as i32), gs!(DF)),
             Op::Cpuid => self.cpuid(),
             Op::Rdtsc => self.rdtsc(),
+            Op::Rdrand { dst } => {
+                ops!(self, gg!(TSC), lc!(6364136223846793005), I64Mul, lc!(1442695040888963407), I64Add, ls!(L_I64A), lg!(L_I64A), gs!(TSC), lg!(L_I64A), I32WrapI64, ls!(L_R));
+                seq!(self; wreg(*dst));
+                ops!(self, ic!(1), gs!(CF), ic!(0), gs!(OF));
+            }
             Op::BitScan { width, reverse, dst, src } =>
                 self.bitscan(*width, *reverse, *dst, *src),
             Op::DoubleShift { width, left, dst, src, count } =>

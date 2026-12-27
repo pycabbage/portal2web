@@ -27,9 +27,7 @@ import {
   D3DDECLTYPE_FLOAT2,
   D3DDECLTYPE_FLOAT3,
   D3DDECLTYPE_FLOAT4,
-  D3DDECLTYPE_UNUSED,
   D3DERR_INVALIDCALL,
-  D3DERR_MOREDATA,
   D3DERR_NOTAVAILABLE,
   D3DFMT_A8R8G8B8,
   D3DFMT_INDEX16,
@@ -110,11 +108,6 @@ import {
   writeCaps,
   writeDisplayMode,
   writeLockedRect,
-  writePresentParameters,
-  writeRect,
-  writeU32s,
-  writeVertexElement9,
-  writeViewport,
 } from "./structs.ts"
 
 const f32 = new DataView(new ArrayBuffer(4))
@@ -138,20 +131,6 @@ function isSab(buf: ArrayBufferLike): boolean {
   )
 }
 
-function parseKv(spec: string): Record<number, number> {
-  const out: Record<number, number> = {}
-  for (const t of spec.split(" ")) {
-    const [k, v] = t.split(":")
-    out[Number(k)] = Number(v)
-  }
-  return out
-}
-
-const DEF_SAMP = parseKv("1:1 2:1 3:1 5:1 6:1 7:1 10:1")
-const DEF_RS = parseKv(
-  "7:1 8:3 14:1 19:2 20:1 22:3 23:4 25:8 58:255 59:255 " +
-    "161:1 168:15 171:1 193:4294967295 207:2 208:1 209:1"
-)
 const NOOP_OK = new Set(
   (
     "TestCooperativeLevel EvictManagedResources SetCursorProperties " +
@@ -260,7 +239,6 @@ interface SurfaceData extends ResFields {
   readonly level: number
   readonly ownTexture: boolean
   readonly isBackBuffer: boolean
-  containerPtr: number
   shadow: number
   readonly shadowSize: number
   lock: LockRegion | null
@@ -300,20 +278,9 @@ interface VDeclData extends ResFields {
   readonly elements: ReadonlyArray<D3DVertexElement9>
 }
 
-interface QueryData extends ResFields {
-  readonly queryType: number
-}
-
-interface SwapData {
-  readonly devicePtr: number
-}
-
 interface DeviceMeta {
   readonly deviceHandle: number
-  readonly d3d9Ptr: number
-  readonly creationParams: readonly [number, number, number, number]
   present: D3DPresentParameters
-  swapChainPtr: number
   backBufferPtr: number
   frameId: number
   readonly constantBuffers: ConstantBufferHandles
@@ -361,7 +328,7 @@ interface SharedPayload {
   resourceType?: number
   device?: DeviceMeta
   surface?: SurfaceData
-  texture?: Omit<TextureData, "surfaces">
+  texture?: TextureData
   buffer?: BufferData
   shader?: {
     stage: "vertex" | "pixel"
@@ -371,7 +338,6 @@ interface SharedPayload {
     source?: D3D9ShaderStageSource | null
   }
   decl?: ReadonlyArray<D3DVertexElement9>
-  query?: QueryData
 }
 
 function isPayload(v: unknown): v is SharedPayload {
@@ -387,6 +353,21 @@ function parsePayload(raw: string): SharedPayload | null {
     return isPayload(v) ? v : null
   } catch {
     return null
+  }
+}
+
+function normalizePresent(
+  p: D3DPresentParameters,
+  fallbackWidth: number,
+  fallbackHeight: number,
+  fallbackFormat: number
+): D3DPresentParameters {
+  return {
+    ...p,
+    backBufferWidth: Math.max(1, p.backBufferWidth || fallbackWidth),
+    backBufferHeight: Math.max(1, p.backBufferHeight || fallbackHeight),
+    backBufferFormat: p.backBufferFormat || fallbackFormat,
+    backBufferCount: Math.max(1, p.backBufferCount || 1),
   }
 }
 
@@ -660,18 +641,17 @@ export class D3D9Shim {
     if (method === "Release") {
       return this.releaseObj(thisPtr)
     }
+    if (iface !== "IDirect3D9") {
+      const core = this.dispatchResource(rec, method, arg)
+      if (core !== undefined) {
+        return core
+      }
+    }
     switch (iface) {
       case "IDirect3D9":
-        return this.dispatchD3D9(rec, slot, method, arg)
+        return this.dispatchD3D9(slot, method, arg)
       case "IDirect3DDevice9":
         return this.dispatchDevice9(rec, slot, method, arg)
-      case "IDirect3DSwapChain9":
-        return this.dispatchSwapChain(
-          asObjectRecord<SwapData>(rec),
-          slot,
-          method,
-          arg
-        )
       case "IDirect3DTexture9":
         return this.dispatchTexture(
           asObjectRecord<TextureData>(rec),
@@ -692,36 +672,10 @@ export class D3D9Shim {
           asObjectRecord<BufferData>(rec),
           slot,
           method,
-          arg,
-          iface === "IDirect3DIndexBuffer9"
-        )
-      case "IDirect3DVertexShader9":
-      case "IDirect3DPixelShader9":
-        return this.dispatchShader(
-          asObjectRecord<ShaderData>(rec),
-          slot,
-          method,
-          arg
-        )
-      case "IDirect3DVertexDeclaration9":
-        return this.dispatchDecl(
-          asObjectRecord<VDeclData>(rec),
-          slot,
-          method,
-          arg
-        )
-      case "IDirect3DQuery9":
-        return this.dispatchQuery(
-          asObjectRecord<QueryData>(rec),
-          slot,
-          method,
           arg
         )
       default:
-        return (
-          this.dispatchResource(rec, method, arg) ??
-          this.stub(iface, slot, method, "unimplemented")
-        )
+        return this.stub(iface, slot, method, "unimplemented")
     }
   }
 
@@ -752,7 +706,6 @@ export class D3D9Shim {
         if (!d) {
           break
         }
-        this.releaseChild(d.meta.swapChainPtr)
         for (const p of d.owned) {
           this.releaseChild(p)
         }
@@ -784,7 +737,6 @@ export class D3D9Shim {
         }
         d.surfaces.clear()
         this.recorder.recordDestroyResource(rec.handle)
-        this.sharedState?.clearTextureSurfaces(rec.handle)
         break
       }
       case "IDirect3DSurface9": {
@@ -824,36 +776,15 @@ export class D3D9Shim {
     if (method === "GetType") {
       return d.resourceType
     }
-    if (method === "GetPrivateData") {
-      return D3DERR_NOTAVAILABLE
-    }
-    if (
-      method === "SetPrivateData" ||
-      method === "FreePrivateData" ||
-      method === "SetPriority" ||
-      method === "GetPriority" ||
-      method === "PreLoad"
-    ) {
-      return S_OK
-    }
     return undefined
   }
 
   private dispatchD3D9(
-    rec: D3D9ObjectRecord,
     slot: number,
     method: string,
     arg: (i: number) => number
   ): number {
     switch (method) {
-      case "RegisterSoftwareDevice":
-        return this.stub(
-          "IDirect3D9",
-          slot,
-          method,
-          "software device unused",
-          S_OK
-        )
       case "GetAdapterCount":
       case "GetAdapterModeCount":
         return 1
@@ -889,17 +820,16 @@ export class D3D9Shim {
           : D3DERR_NOTAVAILABLE
       case "GetDeviceCaps":
         return this.reqPtr(arg(2), () => writeCaps(this.memory, arg(2)))
+      case "GetAdapterMonitor":
+        return this.setU32(arg(1), 0x1_00)
       case "CreateDevice":
-        return this.createDevice(rec, arg)
+        return this.createDevice(arg)
       default:
         return this.stub("IDirect3D9", slot, method, "not implemented")
     }
   }
 
-  private createDevice(
-    rec: D3D9ObjectRecord,
-    arg: (i: number) => number
-  ): number {
+  private createDevice(arg: (i: number) => number): number {
     const out = arg(5)
     if (out === 0) {
       return D3DERR_INVALIDCALL
@@ -911,17 +841,13 @@ export class D3D9Shim {
       arg(4) !== 0
         ? readPresentParameters(this.memory, arg(4))
         : DEFAULT_PRESENT_PARAMETERS
-    const [w, h] = [
-      Math.max(1, raw.backBufferWidth || this.width),
-      Math.max(1, raw.backBufferHeight || this.height),
-    ]
-    const present: D3DPresentParameters = {
-      ...raw,
-      backBufferWidth: w,
-      backBufferHeight: h,
-      backBufferFormat: raw.backBufferFormat || D3DFMT_A8R8G8B8,
-      backBufferCount: Math.max(1, raw.backBufferCount || 1),
-    }
+    const present = normalizePresent(
+      raw,
+      this.width,
+      this.height,
+      D3DFMT_A8R8G8B8
+    )
+    const { backBufferWidth: w, backBufferHeight: h } = present
     const handle = this.om.allocateGpuHandle()
     const ubo =
       GPU_BUFFER_USAGE_UNIFORM |
@@ -977,10 +903,7 @@ export class D3D9Shim {
     )
     const dev = this.makeDevice(0, {
       deviceHandle: handle,
-      d3d9Ptr: rec.ptr,
-      creationParams: [arg(0), arg(1), arg(2), arg(3)],
       present,
-      swapChainPtr: 0,
       backBufferPtr: 0,
       frameId: 0,
       constantBuffers: cbs,
@@ -994,16 +917,11 @@ export class D3D9Shim {
     const devRec = this.createTracked("IDirect3DDevice9", dev, { handle })
     dev.ptr = devRec.ptr
     this.devices.set(devRec.ptr, dev)
-    const swap = this.createTracked<SwapData>("IDirect3DSwapChain9", {
-      devicePtr: devRec.ptr,
-    })
-    dev.meta.swapChainPtr = swap.ptr
     dev.meta.backBufferPtr = this.createSurface(dev, {
       width: w,
       height: h,
       format: present.backBufferFormat,
       isBackBuffer: true,
-      containerPtr: swap.ptr,
     }).ptr
     if (present.enableAutoDepthStencil) {
       const ds = this.createRenderable(
@@ -1208,22 +1126,11 @@ export class D3D9Shim {
       case "IDirect3DDevice9":
         payload = { device: asObjectRecord<DeviceData>(rec).data.meta }
         break
-      case "IDirect3DSwapChain9":
-        payload = { devicePtr: asObjectRecord<SwapData>(rec).data.devicePtr }
-        break
       case "IDirect3DSurface9":
         payload = { surface: asObjectRecord<SurfaceData>(rec).data }
         break
       case "IDirect3DTexture9": {
-        const { surfaces, ...rest } = asObjectRecord<TextureData>(rec).data
-        payload = { texture: rest }
-        for (const [lvl, sp] of surfaces) {
-          try {
-            shared.registerTextureSurface(rec.handle, lvl, sp)
-          } catch {
-            // ignore
-          }
-        }
+        payload = { texture: asObjectRecord<TextureData>(rec).data }
         break
       }
       case "IDirect3DVertexBuffer9":
@@ -1262,9 +1169,6 @@ export class D3D9Shim {
         }
         break
       }
-      case "IDirect3DQuery9":
-        payload = { query: asObjectRecord<QueryData>(rec).data }
-        break
       default:
         break
     }
@@ -1295,8 +1199,6 @@ export class D3D9Shim {
         this.devices.set(ptr, dev)
         return dev
       }
-      case "IDirect3DSwapChain9":
-        return { devicePtr: p.devicePtr ?? 0 } satisfies SwapData
       case "IDirect3DSurface9":
         return p.surface
       case "IDirect3DTexture9":
@@ -1335,8 +1237,6 @@ export class D3D9Shim {
           resourceType: p.resourceType ?? 0,
           elements: p.decl ?? [],
         } satisfies VDeclData
-      case "IDirect3DQuery9":
-        return p.query
       default:
         return {
           devicePtr: p.devicePtr ?? 0,
@@ -1416,7 +1316,6 @@ export class D3D9Shim {
       level?: number
       ownTexture?: boolean
       isBackBuffer?: boolean
-      containerPtr?: number
     }
   ): D3D9ObjectRecord<SurfaceData> {
     const rec = this.createTracked<SurfaceData>("IDirect3DSurface9", {
@@ -1431,7 +1330,6 @@ export class D3D9Shim {
       level: init.level ?? 0,
       ownTexture: init.ownTexture ?? false,
       isBackBuffer: init.isBackBuffer ?? false,
-      containerPtr: init.containerPtr ?? d.ptr,
       shadow: 0,
       shadowSize: surfaceByteSize(init.format, init.width, init.height),
       lock: null,
@@ -1459,6 +1357,49 @@ export class D3D9Shim {
     return S_OK
   }
 
+  private bindDeviceObject(
+    d: DeviceData,
+    ptr: number,
+    method: string
+  ): number | undefined {
+    const match = /^Set(VertexDeclaration|VertexShader|PixelShader)$/.exec(
+      method
+    )
+    if (!match) {
+      return undefined
+    }
+    const fields: Record<
+      string,
+      readonly [D3D9InterfaceName, number, (p: number) => void]
+    > = {
+      VertexDeclaration: [
+        "IDirect3DVertexDeclaration9",
+        D3D9_DS.decl,
+        (p: number) => {
+          d.vertexDeclaration = p
+        },
+      ],
+      VertexShader: [
+        "IDirect3DVertexShader9",
+        D3D9_DS.vs,
+        (p: number) => {
+          d.vertexShader = p
+        },
+      ],
+      PixelShader: [
+        "IDirect3DPixelShader9",
+        D3D9_DS.ps,
+        (p: number) => {
+          d.pixelShader = p
+        },
+      ],
+    }
+    const field = fields[match[1] ?? ""]
+    return field
+      ? this.bindObj(d, ptr, field[0], field[1], field[2])
+      : undefined
+  }
+
   private dispatchDevice9(
     rec: D3D9ObjectRecord,
     slot: number,
@@ -1470,9 +1411,9 @@ export class D3D9Shim {
       return D3DERR_INVALIDCALL
     }
     this.hydrateDevice(d)
-    const core = this.dispatchResource(rec, method, arg)
-    if (core !== undefined) {
-      return core
+    const objectResult = this.bindDeviceObject(d, arg(0), method)
+    if (objectResult !== undefined) {
+      return objectResult
     }
     if (NOOP_OK.has(method)) {
       return S_OK
@@ -1483,31 +1424,6 @@ export class D3D9Shim {
       return this.dStub(slot, method, "unimplemented", so[0])
     }
     switch (method) {
-      case "GetAvailableTextureMem":
-        return 256 * 1024 * 1024
-      case "GetNumberOfSwapChains":
-        return 1
-      case "GetDirect3D":
-        return this.outPtr(arg(0), d.meta.d3d9Ptr)
-      case "GetDeviceCaps":
-        return this.reqPtr(arg(0), () => writeCaps(this.memory, arg(0)))
-      case "GetDisplayMode":
-        return this.reqPtr(arg(1), () =>
-          writeDisplayMode(this.memory, arg(1), {
-            width: d.meta.present.backBufferWidth,
-            height: d.meta.present.backBufferHeight,
-            refreshRate: this.refreshRate,
-            format: d.meta.present.backBufferFormat,
-          })
-        )
-      case "GetCreationParameters":
-        return this.reqPtr(arg(0), () =>
-          writeU32s(this.memory, arg(0), d.meta.creationParams)
-        )
-      case "GetSwapChain":
-        return arg(0) !== 0 || arg(1) === 0
-          ? D3DERR_INVALIDCALL
-          : this.outPtr(arg(1), d.meta.swapChainPtr)
       case "Reset":
         return this.resetDevice(rec, d, arg(0))
       case "Present":
@@ -1519,11 +1435,6 @@ export class D3D9Shim {
           arg(1) >= Math.max(1, d.meta.present.backBufferCount)
           ? D3DERR_INVALIDCALL
           : this.outPtr(arg(3), d.meta.backBufferPtr)
-      case "GetRasterStatus":
-        return this.reqPtr(arg(0), () => writeU32s(this.memory, arg(0), [1, 0]))
-      case "ValidateDevice":
-      case "GetStreamSourceFreq":
-        return this.setU32(arg(method === "ValidateDevice" ? 0 : 1), 1)
       case "CreateTexture":
         return this.createTexture(d, slot, arg)
       case "CreateVertexBuffer":
@@ -1546,17 +1457,6 @@ export class D3D9Shim {
         )
         return surf ? this.setU32(out, surf.ptr) : D3DERR_NOTAVAILABLE
       }
-      case "CreateOffscreenPlainSurface": {
-        const [w, h, fmt, pool, out] = [arg(0), arg(1), arg(2), arg(3), arg(4)]
-        if (out === 0 || w === 0 || h === 0 || !formatInfo(fmt)) {
-          return D3DERR_INVALIDCALL
-        }
-        this.memory.setU32(
-          out,
-          this.createSurface(d, { width: w, height: h, format: fmt, pool }).ptr
-        )
-        return this.dStub(slot, method, "CPU shadow surface")
-      }
       case "SetRenderTarget": {
         const [idx, ptr] = [arg(0), arg(1)]
         if (idx >= 4) {
@@ -1578,14 +1478,6 @@ export class D3D9Shim {
         this.wShared(d, D3D9_DS.rt + idx, d.renderTargets.get(idx) ?? 0)
         return S_OK
       }
-      case "GetRenderTarget": {
-        const t =
-          d.renderTargets.get(arg(0)) ??
-          (arg(0) === 0 ? d.meta.backBufferPtr : 0)
-        return arg(1) === 0 || t === 0
-          ? D3DERR_INVALIDCALL
-          : this.outPtr(arg(1), t)
-      }
       case "SetDepthStencilSurface": {
         const ptr = arg(0)
         if (ptr !== 0) {
@@ -1602,10 +1494,6 @@ export class D3D9Shim {
         this.wShared(d, D3D9_DS.depth, ptr)
         return S_OK
       }
-      case "GetDepthStencilSurface":
-        return arg(0) === 0 || d.depthStencil === 0
-          ? D3DERR_INVALIDCALL
-          : this.outPtr(arg(0), d.depthStencil)
       case "Clear": {
         const target = this.targetRef(
           d.renderTargets.get(0) ?? d.meta.backBufferPtr,
@@ -1628,20 +1516,11 @@ export class D3D9Shim {
           d.viewport = readViewport(this.memory, arg(0))
           this.publishViewport(d)
         })
-      case "GetViewport":
-        return this.reqPtr(arg(0), () =>
-          writeViewport(this.memory, arg(0), d.viewport)
-        )
       case "SetScissorRect":
         return this.reqPtr(arg(0), () => {
           d.scissorRect = readRect(this.memory, arg(0))
           this.publishViewport(d)
         })
-      case "GetScissorRect":
-        if (arg(0) !== 0) {
-          writeRect(this.memory, arg(0), d.scissorRect)
-        }
-        return S_OK
       case "SetRenderState":
         d.renderStates.set(arg(0), arg(1) >>> 0)
         this.setIndexed(
@@ -1652,15 +1531,6 @@ export class D3D9Shim {
           arg(1) >>> 0
         )
         return S_OK
-      case "GetRenderState":
-        return this.setU32(
-          arg(1),
-          d.renderStates.get(arg(0)) ?? DEF_RS[arg(0)] ?? 0
-        )
-      case "GetTexture":
-        return arg(0) >= D3D9_MAX_TEXTURE_STAGES
-          ? D3DERR_INVALIDCALL
-          : this.outPtr(arg(1), d.textures[arg(0)] ?? 0)
       case "SetTexture":
         if (
           arg(0) >= D3D9_MAX_TEXTURE_STAGES ||
@@ -1671,13 +1541,6 @@ export class D3D9Shim {
         d.textures[arg(0)] = arg(1)
         this.wShared(d, D3D9_DS.textures + arg(0), arg(1))
         return S_OK
-      case "GetSamplerState":
-        return this.setU32(
-          arg(2),
-          (d.samplerStates.get(arg(0))?.get(arg(1)) ??
-            DEF_SAMP[arg(1)] ??
-            0) >>> 0
-        )
       case "SetSamplerState": {
         const [st, t, val] = [arg(0), arg(1), arg(2) >>> 0]
         if (st >= D3D9_MAX_TEXTURE_STAGES) {
@@ -1736,24 +1599,10 @@ export class D3D9Shim {
         d.owned.add(vd.ptr)
         return this.setU32(arg(1), vd.ptr)
       }
-      case "SetVertexDeclaration":
-        return this.bindObj(
-          d,
-          arg(0),
-          "IDirect3DVertexDeclaration9",
-          D3D9_DS.decl,
-          (p) => {
-            d.vertexDeclaration = p
-          }
-        )
-      case "GetVertexDeclaration":
-        return this.outPtr(arg(0), d.vertexDeclaration)
       case "SetFVF":
         d.fvf = arg(0) >>> 0
         this.wShared(d, D3D9_DS.fvf, d.fvf)
         return S_OK
-      case "GetFVF":
-        return this.setU32(arg(0), d.fvf)
       case "CreateVertexShader":
       case "CreatePixelShader":
         return this.createShader(
@@ -1763,30 +1612,6 @@ export class D3D9Shim {
           arg(0),
           arg(1)
         )
-      case "SetVertexShader":
-        return this.bindObj(
-          d,
-          arg(0),
-          "IDirect3DVertexShader9",
-          D3D9_DS.vs,
-          (p) => {
-            d.vertexShader = p
-          }
-        )
-      case "SetPixelShader":
-        return this.bindObj(
-          d,
-          arg(0),
-          "IDirect3DPixelShader9",
-          D3D9_DS.ps,
-          (p) => {
-            d.pixelShader = p
-          }
-        )
-      case "GetVertexShader":
-        return this.outPtr(arg(0), d.vertexShader)
-      case "GetPixelShader":
-        return this.outPtr(arg(0), d.pixelShader)
       case "SetStreamSource": {
         const [st, vb, off, stride] = [arg(0), arg(1), arg(2), arg(3)]
         if (st >= 16 || !this.isValid(vb, "IDirect3DVertexBuffer9")) {
@@ -1805,12 +1630,6 @@ export class D3D9Shim {
         )
         return S_OK
       }
-      case "GetStreamSource": {
-        const b = d.streams.get(arg(0))
-        this.outPtr(arg(1), b?.vbPtr ?? 0)
-        this.setU32(arg(2), b?.offset ?? 0)
-        return this.setU32(arg(3), b?.stride ?? 0)
-      }
       case "SetIndices": {
         const [ib, bv] = [arg(0), arg(1) >>> 0]
         if (!this.isValid(ib, "IDirect3DIndexBuffer9")) {
@@ -1824,32 +1643,16 @@ export class D3D9Shim {
         })
         return S_OK
       }
-      case "GetIndices":
-        this.outPtr(arg(0), d.indices)
-        return this.setU32(arg(1), d.indicesBaseVertex)
-      case "CreateQuery": {
-        if (arg(1) === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        const q = this.createTracked<QueryData>("IDirect3DQuery9", {
-          devicePtr: d.ptr,
-          resourceType: 0,
-          queryType: arg(0),
-        })
-        d.owned.add(q.ptr)
-        return this.setU32(arg(1), q.ptr)
-      }
       default: {
-        const cm = /^(Set|Get)(Vertex|Pixel)ShaderConstant([FBI])$/.exec(method)
+        const cm = /^Set(Vertex|Pixel)ShaderConstant([FBI])$/.exec(method)
         if (cm) {
           return this.transferConst(
             d,
-            cm[2] === "Vertex" ? "vertex" : "pixel",
-            cm[3] === "F" ? "float" : cm[3] === "B" ? "bool" : "int",
+            cm[1] === "Vertex" ? "vertex" : "pixel",
+            cm[2] === "F" ? "float" : cm[2] === "B" ? "bool" : "int",
             arg(0),
             arg(1),
-            arg(2),
-            cm[1] === "Set"
+            arg(2)
           )
         }
         return this.dStub(slot, method, "not implemented", E_NOTIMPL)
@@ -1866,15 +1669,13 @@ export class D3D9Shim {
       return D3DERR_INVALIDCALL
     }
     const p = readPresentParameters(this.memory, paramsPtr)
-    const w = Math.max(1, p.backBufferWidth || d.meta.present.backBufferWidth)
-    const h = Math.max(1, p.backBufferHeight || d.meta.present.backBufferHeight)
-    d.meta.present = {
-      ...p,
-      backBufferWidth: w,
-      backBufferHeight: h,
-      backBufferFormat: p.backBufferFormat || d.meta.present.backBufferFormat,
-      backBufferCount: Math.max(1, p.backBufferCount || 1),
-    }
+    d.meta.present = normalizePresent(
+      p,
+      d.meta.present.backBufferWidth,
+      d.meta.present.backBufferHeight,
+      d.meta.present.backBufferFormat
+    )
+    const { backBufferWidth: w, backBufferHeight: h } = d.meta.present
     const bb = this.om.lookup<SurfaceData>(d.meta.backBufferPtr)
     if (bb) {
       bb.data.width = w
@@ -2081,44 +1882,25 @@ export class D3D9Shim {
     kind: "float" | "bool" | "int",
     start: number,
     ptr: number,
-    count: number,
-    upload: boolean
+    count: number
   ): number {
-    const vs = stage === "vertex"
     const sh = d.shadows
     const cb = d.meta.constantBuffers
-    const [arr, dsOff, bufH, max] =
-      kind === "bool"
-        ? vs
-          ? ([
-              sh.vsBool,
-              D3D9_DS.vsBool,
-              cb.vsBool,
-              D3D9_MAX_BOOL_CONST,
-            ] as const)
-          : ([
-              sh.psBool,
-              D3D9_DS.psBool,
-              cb.psBool,
-              D3D9_MAX_BOOL_CONST,
-            ] as const)
-        : kind === "float"
-          ? vs
-            ? ([
-                sh.vsFloat,
-                D3D9_DS.vsFloat,
-                cb.vsFloat,
-                D3D9_MAX_VERTEX_SHADER_CONST,
-              ] as const)
-            : ([
-                sh.psFloat,
-                D3D9_DS.psFloat,
-                cb.psFloat,
-                D3D9_MAX_PIXEL_SHADER_CONST,
-              ] as const)
-          : vs
-            ? ([sh.vsInt, D3D9_DS.vsInt, cb.vsInt, D3D9_MAX_INT_CONST] as const)
-            : ([sh.psInt, D3D9_DS.psInt, cb.psInt, D3D9_MAX_INT_CONST] as const)
+    const targets = [
+      [
+        [sh.vsFloat, D3D9_DS.vsFloat, cb.vsFloat, D3D9_MAX_VERTEX_SHADER_CONST],
+        [sh.vsBool, D3D9_DS.vsBool, cb.vsBool, D3D9_MAX_BOOL_CONST],
+        [sh.vsInt, D3D9_DS.vsInt, cb.vsInt, D3D9_MAX_INT_CONST],
+      ],
+      [
+        [sh.psFloat, D3D9_DS.psFloat, cb.psFloat, D3D9_MAX_PIXEL_SHADER_CONST],
+        [sh.psBool, D3D9_DS.psBool, cb.psBool, D3D9_MAX_BOOL_CONST],
+        [sh.psInt, D3D9_DS.psInt, cb.psInt, D3D9_MAX_INT_CONST],
+      ],
+    ] as const
+    const stageIndex = stage === "vertex" ? 0 : 1
+    const kindIndex = kind === "float" ? 0 : kind === "bool" ? 1 : 2
+    const [arr, dsOff, bufH, max] = targets[stageIndex][kindIndex]
     if (count === 0) {
       return S_OK
     }
@@ -2126,46 +1908,23 @@ export class D3D9Shim {
       return D3DERR_INVALIDCALL
     }
     const n = Math.min(count, max - start)
+    const bytes = new Uint8Array(n * 16)
     if (kind === "bool") {
-      if (!upload) {
-        for (let i = 0; i < n; i += 1) {
-          this.memory.setU32(ptr + i * 4, arr[(start + i) * 4] !== 0 ? 1 : 0)
-        }
-        return S_OK
-      }
-      const packed = new Uint8Array(n * 16)
-      const view = new DataView(packed.buffer)
+      const view = new DataView(bytes.buffer)
       for (let i = 0; i < n; i += 1) {
         const v = this.memory.u32(ptr + i * 4) !== 0 ? 1 : 0
         view.setUint32(i * 16, v, true)
         arr[(start + i) * 4] = v
       }
-      this.withShared(d, (v) => v.set(arr, dsOff))
-      const p = this.arena.write(packed)
-      this.recorder.recordWriteBuffer(
-        bufH,
-        start * 16,
-        p.offset,
-        p.length,
-        GPU_SPACE_ARENA
+    } else {
+      bytes.set(this.memory.readBytes(ptr, n * 16))
+      arr.set(
+        kind === "float"
+          ? new Float32Array(bytes.buffer, bytes.byteOffset, n * 4)
+          : new Int32Array(bytes.buffer, bytes.byteOffset, n * 4),
+        start * 4
       )
-      return S_OK
     }
-    if (!upload) {
-      const sl = arr.subarray(start * 4, (start + n) * 4)
-      this.memory.writeBytes(
-        ptr,
-        new Uint8Array(sl.buffer, sl.byteOffset, sl.byteLength)
-      )
-      return S_OK
-    }
-    const bytes = this.memory.readBytes(ptr, n * 16)
-    arr.set(
-      kind === "float"
-        ? new Float32Array(bytes.buffer, bytes.byteOffset, n * 4)
-        : new Int32Array(bytes.buffer, bytes.byteOffset, n * 4),
-      start * 4
-    )
     this.withShared(d, (v) =>
       v.set(new Int32Array(arr.buffer, arr.byteOffset, arr.length), dsOff)
     )
@@ -2567,90 +2326,14 @@ export class D3D9Shim {
     return S_OK
   }
 
-  private dispatchSwapChain(
-    rec: D3D9ObjectRecord<SwapData>,
-    slot: number,
-    method: string,
-    arg: (i: number) => number
-  ): number {
-    let d = this.devices.get(rec.data.devicePtr)
-    if (!d && this.sharedState && rec.data.devicePtr !== 0) {
-      this.om.lookup(rec.data.devicePtr)
-      d = this.devices.get(rec.data.devicePtr)
-    }
-    if (!d) {
-      return D3DERR_INVALIDCALL
-    }
-    switch (method) {
-      case "Present":
-        this.recordPresent(d)
-        return S_OK
-      case "GetBackBuffer":
-        return arg(2) === 0
-          ? D3DERR_INVALIDCALL
-          : this.outPtr(arg(2), d.meta.backBufferPtr)
-      case "GetDevice":
-        return this.outPtr(arg(0), d.ptr)
-      case "GetPresentParameters":
-        if (arg(0) !== 0) {
-          writePresentParameters(this.memory, arg(0), d.meta.present)
-        }
-        return S_OK
-      case "GetDisplayMode":
-        if (arg(0) !== 0) {
-          writeDisplayMode(this.memory, arg(0), {
-            width: d.meta.present.backBufferWidth,
-            height: d.meta.present.backBufferHeight,
-            refreshRate: this.refreshRate,
-            format: d.meta.present.backBufferFormat,
-          })
-        }
-        return S_OK
-      default:
-        return this.stub("IDirect3DSwapChain9", slot, method, "not implemented")
-    }
-  }
-
   private dispatchTexture(
     rec: D3D9ObjectRecord<TextureData>,
     slot: number,
     method: string,
     arg: (i: number) => number
   ): number {
-    const core = this.dispatchResource(rec, method, arg)
-    if (core !== undefined) {
-      return core
-    }
     const d = rec.data
     switch (method) {
-      case "GetLevelCount":
-        return d.levels
-      case "SetLOD":
-      case "GetLOD":
-        return d.levels
-      case "SetAutoGenFilterType":
-      case "GetAutoGenFilterType":
-        return 2
-      case "GenerateMipSubLevels":
-      case "AddDirtyRect":
-        return S_OK
-      case "GetLevelDesc": {
-        const lvl = arg(0)
-        return lvl >= d.levels
-          ? D3DERR_INVALIDCALL
-          : this.reqPtr(arg(1), () =>
-              writeU32s(this.memory, arg(1), [
-                d.format,
-                D3DRTYPE_SURFACE,
-                d.usage,
-                d.pool,
-                0,
-                0,
-                Math.max(1, d.width >> lvl),
-                Math.max(1, d.height >> lvl),
-              ])
-            )
-      }
       case "GetSurfaceLevel":
         return arg(0) >= d.levels || arg(1) === 0
           ? D3DERR_INVALIDCALL
@@ -2686,14 +2369,6 @@ export class D3D9Shim {
     if (local) {
       return local
     }
-    const sp = this.sharedState?.lookupTextureSurface(tex.handle, lvl) ?? null
-    if (sp !== null) {
-      const ex = this.om.lookup<SurfaceData>(sp)
-      if (ex) {
-        tex.data.surfaces.set(lvl, ex.ptr)
-        return ex
-      }
-    }
     const s = this.createSurface(this.deviceOf(tex), {
       width: Math.max(1, tex.data.width >> lvl),
       height: Math.max(1, tex.data.height >> lvl),
@@ -2702,10 +2377,8 @@ export class D3D9Shim {
       pool: tex.data.pool,
       textureHandle: tex.handle,
       level: lvl,
-      containerPtr: tex.ptr,
     })
     tex.data.surfaces.set(lvl, s.ptr)
-    this.sharedState?.registerTextureSurface(tex.handle, lvl, s.ptr)
     this.syncMeta(tex)
     return s
   }
@@ -2716,27 +2389,7 @@ export class D3D9Shim {
     method: string,
     arg: (i: number) => number
   ): number {
-    const core = this.dispatchResource(rec, method, arg)
-    if (core !== undefined) {
-      return core
-    }
-    const s = rec.data
     switch (method) {
-      case "GetContainer":
-        return this.outPtr(arg(1), s.containerPtr)
-      case "GetDesc":
-        return this.reqPtr(arg(0), () =>
-          writeU32s(this.memory, arg(0), [
-            s.format,
-            s.resourceType,
-            s.usage,
-            s.pool,
-            0,
-            0,
-            s.width,
-            s.height,
-          ])
-        )
       case "LockRect":
         return this.lockSurface(rec, arg(0), arg(1))
       case "UnlockRect":
@@ -2941,13 +2594,8 @@ export class D3D9Shim {
     rec: D3D9ObjectRecord<BufferData>,
     slot: number,
     method: string,
-    arg: (i: number) => number,
-    isIdx: boolean
+    arg: (i: number) => number
   ): number {
-    const core = this.dispatchResource(rec, method, arg)
-    if (core !== undefined) {
-      return core
-    }
     const d = rec.data
     switch (method) {
       case "Lock": {
@@ -2975,129 +2623,9 @@ export class D3D9Shim {
         )
         return S_OK
       }
-      case "GetDesc":
-        return this.reqPtr(arg(0), () =>
-          writeU32s(
-            this.memory,
-            arg(0),
-            isIdx
-              ? [d.format, D3DRTYPE_INDEXBUFFER, d.usage, d.pool, d.size]
-              : [
-                  D3DFMT_VERTEXDATA,
-                  D3DRTYPE_VERTEXBUFFER,
-                  d.usage,
-                  d.pool,
-                  d.size,
-                  d.fvf,
-                ]
-          )
-        )
-      case "UnlockActualSize":
-        return this.stub(rec.interfaceName, slot, method, "ToGL no-op", S_OK)
       default:
         return this.stub(rec.interfaceName, slot, method, "unexpected method")
     }
-  }
-
-  private writeSizedOut(
-    out: number,
-    sizePtr: number,
-    req: number,
-    write: () => void
-  ): number {
-    if (sizePtr === 0) {
-      return D3DERR_INVALIDCALL
-    }
-    const cap = out === 0 ? 0 : this.memory.u32(sizePtr) >>> 0
-    this.memory.setU32(sizePtr, req)
-    if (out === 0) {
-      return S_OK
-    }
-    if (cap < req) {
-      return D3DERR_MOREDATA
-    }
-    write()
-    return S_OK
-  }
-
-  private dispatchShader(
-    rec: D3D9ObjectRecord<ShaderData>,
-    slot: number,
-    method: string,
-    arg: (i: number) => number
-  ): number {
-    const core = this.dispatchResource(rec, method, arg)
-    if (core !== undefined) {
-      return core
-    }
-    return method === "GetFunction"
-      ? this.writeSizedOut(arg(0), arg(1), rec.data.bytecode.byteLength, () =>
-          this.memory.writeBytes(arg(0), rec.data.bytecode)
-        )
-      : this.stub(rec.interfaceName, slot, method, "unexpected method")
-  }
-
-  private dispatchDecl(
-    rec: D3D9ObjectRecord<VDeclData>,
-    slot: number,
-    method: string,
-    arg: (i: number) => number
-  ): number {
-    const core = this.dispatchResource(rec, method, arg)
-    if (core !== undefined) {
-      return core
-    }
-    if (method === "GetDeclaration") {
-      const els = rec.data.elements
-      return this.writeSizedOut(arg(0), arg(1), (els.length + 1) * 8, () => {
-        for (let i = 0; i < els.length; i += 1) {
-          const el = els[i]
-          if (el) {
-            writeVertexElement9(this.memory, arg(0) + i * 8, el)
-          }
-        }
-        writeVertexElement9(this.memory, arg(0) + els.length * 8, {
-          stream: 0xff,
-          offset: 0,
-          type: D3DDECLTYPE_UNUSED,
-          method: 0,
-          usage: 0,
-          usageIndex: 0,
-        })
-      })
-    }
-    return this.stub(rec.interfaceName, slot, method, "unexpected method")
-  }
-
-  private dispatchQuery(
-    rec: D3D9ObjectRecord<QueryData>,
-    slot: number,
-    method: string,
-    arg: (i: number) => number
-  ): number {
-    const core = this.dispatchResource(rec, method, arg)
-    if (core !== undefined) {
-      return method === "GetType" ? rec.data.queryType : core
-    }
-    if (method === "GetDataSize") {
-      return rec.data.queryType === 10 ? 8 : 4
-    }
-    if (method === "Issue") {
-      return S_OK
-    }
-    if (method === "GetData") {
-      if (arg(0) !== 0 && arg(1) >= 4) {
-        this.memory.setU32(arg(0), rec.data.queryType === 8 ? 1 : 0)
-      }
-      return this.stub(
-        "IDirect3DQuery9",
-        slot,
-        method,
-        "synthetic query result",
-        S_OK
-      )
-    }
-    return this.stub("IDirect3DQuery9", slot, method, "unexpected method")
   }
 }
 

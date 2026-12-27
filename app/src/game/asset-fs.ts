@@ -29,11 +29,11 @@ export class WorkerAssetFS {
 
   private entry(kind: SyncReadKind, id: string): { size: number; id: string } {
     if (kind === "asset") {
-      const e = this.index.assetByPath.get(normalizeLogicalPath(id))
-      if (!e) {
+      const asset = this.index.assetByPath.get(normalizeLogicalPath(id))
+      if (!asset) {
         throw new Error(`asset not found: ${id}`)
       }
-      return { size: e.size, id: e.logicalPath }
+      return { size: asset.size, id: asset.logicalPath }
     }
     const w = this.index.wasmById.get(id)
     if (!w) {
@@ -42,10 +42,11 @@ export class WorkerAssetFS {
     if (kind === "wasm") {
       return { size: w.size, id }
     }
-    if (!w.memoryImage) {
+    const image = w.memoryImage
+    if (!image) {
       throw new Error(`wasm ${id} has no memoryImage`)
     }
-    return { size: w.memoryImage.size, id: w.memoryImage.sha256 }
+    return { size: image.size, id: image.sha256 }
   }
 
   assetSize(path: string): number {

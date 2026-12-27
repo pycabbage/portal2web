@@ -7,7 +7,6 @@ import {
   errorMessage,
   getI32Global,
   getWasmFunction,
-  hasWasmFunction,
   requireSharedArrayBuffer,
   setEntryStackPointer,
   setStackPointer,
@@ -15,17 +14,19 @@ import {
 } from "./wasm-helpers.ts"
 import type { SharedShimOptions } from "./wasm-helpers.ts"
 import type { WorkerPort } from "./worker-adapter.ts"
+import type { SharedRuntimeLayout } from "./shared-memory-layout.ts"
 
-export interface WorkerLayoutDesc {
-  readonly configPtr: number
-  readonly jobQueueBase: number
-  readonly jobQueueCapacity: number
-  readonly descBase: number
-  readonly descCount: number
-  readonly descStride: number
-  readonly hostHeapBase: number
-  readonly hostHeapSize: number
-}
+export type WorkerLayoutDesc = Pick<
+  SharedRuntimeLayout,
+  | "configPtr"
+  | "jobQueueBase"
+  | "jobQueueCapacity"
+  | "descBase"
+  | "descCount"
+  | "descStride"
+  | "hostHeapBase"
+  | "hostHeapSize"
+>
 
 export interface RuntimeWorkerInitMessage extends SharedShimOptions {
   readonly type: "init"
@@ -128,7 +129,8 @@ function runWorkerLoop(port: WorkerPort, init: RuntimeWorkerInitMessage): void {
   }
 
   const lifted = init.liftedEntryExportName ?? "run"
-  const hasEntry = hasWasmFunction(entryInstance, init.entryExportName)
+  const hasEntry =
+    typeof entryInstance.exports[init.entryExportName] === "function"
   const hasDisp = targets.some(
     (t) => t.exportNames.has("p2w_has_addr") || t.exportNames.has("p2w_invoke")
   )

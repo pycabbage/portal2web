@@ -29,7 +29,7 @@ export const IDIRECT3D9_METHODS = [
       "GetAdapterModeCount EnumAdapterModes GetAdapterDisplayMode " +
       "CheckDeviceType CheckDeviceFormat CheckDeviceMultiSampleType " +
       "CheckDepthStencilMatch CheckDeviceFormatConversion " +
-      "GetDeviceCaps CreateDevice"
+      "GetDeviceCaps GetAdapterMonitor CreateDevice"
   ),
 ]
 

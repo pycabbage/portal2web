@@ -6,7 +6,6 @@ export const GPU_COMMAND_HEAD_OFFSET = 0
 export const GPU_COMMAND_TAIL_OFFSET = 64
 export const GPU_COMMAND_SEQUENCE_OFFSET = 128
 export const GPU_COMMAND_STATUS_OFFSET = 192
-const [COMP_OFF, COMP_SLOTS, COMP_STRIDE] = [256, 32, 4]
 
 export const GPU_COMMAND_RING_OFFSET = 1024
 export const GPU_COMMAND_CAPACITY = 256
@@ -37,12 +36,8 @@ export const GPU_OP_CREATE_BUFFER = 3
 export const GPU_OP_WRITE_BUFFER = 4
 export const GPU_OP_CREATE_TEXTURE = 5
 export const GPU_OP_WRITE_TEXTURE = 6
-export const GPU_OP_DRAW = 7
 export const GPU_OP_PRESENT = 8
 export const GPU_OP_DESTROY_RESOURCE = 9
-export const GPU_OP_MAP_READBACK = 10
-export const GPU_OP_ON_SUBMITTED_WORK_DONE = 11
-export const GPU_OP_COPY_BUFFER = 12
 export const GPU_OP_CREATE_SHADER_MODULE = 13
 export const GPU_OP_CREATE_RENDER_PIPELINE = 14
 export const GPU_OP_CREATE_SAMPLER = 15
@@ -82,8 +77,6 @@ export const GPU_SPACE_WASM_MEMORY = 1
 export const GPU_CLEAR_COLOR = 1
 export const GPU_CLEAR_DEPTH = 2
 export const GPU_CLEAR_STENCIL = 4
-
-const [COMP_PENDING, COMP_DONE, COMP_ERROR] = [1, 2, 3]
 
 export interface GpuCommandDescriptor {
   readonly sequence: number
@@ -307,36 +300,12 @@ export class GpuCommandRecorder {
     )
   }
 
-  recordDraw(vb: number, count: number): void {
-    this.push(GPU_OP_DRAW, vb, Math.max(0, count | 0))
-  }
-
   recordPresent(frameId = 0): void {
     this.push(GPU_OP_PRESENT, 0, frameId)
   }
 
   recordDestroyResource(h: number): void {
     this.push(GPU_OP_DESTROY_RESOURCE, h)
-  }
-
-  recordMapReadback(
-    h: number,
-    slot: number,
-    bOff: number,
-    sz: number,
-    dOff: number
-  ): void {
-    this.push(GPU_OP_MAP_READBACK, h, slot, bOff, sz, dOff)
-  }
-
-  recordCopyBuffer(
-    src: number,
-    sOff: number,
-    dst: number,
-    dOff: number,
-    sz: number
-  ): void {
-    this.push(GPU_OP_COPY_BUFFER, src, sOff, dst, dOff, sz)
   }
 
   private waitForSpace(): void {
@@ -458,77 +427,6 @@ export class GpuCommandRingConsumer {
       return Atomics.wait(this.ints, SEQ_I, observed, timeoutMs)
     } catch {
       return "timed-out"
-    }
-  }
-}
-
-export interface GpuCompletionResult {
-  readonly status: "done" | "error" | "timeout"
-  readonly value?: number
-  readonly errorCode?: number
-}
-
-export class GpuCompletionTable {
-  private readonly ints: Int32Array
-
-  constructor(buffer: SharedArrayBuffer) {
-    this.ints = assertBuf(buffer)
-  }
-
-  private base(slot: number): number {
-    if (!Number.isInteger(slot) || slot < 0 || slot >= COMP_SLOTS) {
-      throw new RangeError(`invalid gpu completion slot: ${slot}`)
-    }
-    return COMP_OFF / 4 + slot * COMP_STRIDE
-  }
-
-  begin(slot: number): void {
-    const b = this.base(slot)
-    Atomics.store(this.ints, b + 1, 0)
-    Atomics.store(this.ints, b + 2, 0)
-    Atomics.store(this.ints, b, COMP_PENDING)
-  }
-
-  complete(slot: number, statusCode = 0, value = 0): void {
-    const b = this.base(slot)
-    Atomics.store(this.ints, b + 1, statusCode | 0)
-    Atomics.store(this.ints, b + 2, value | 0)
-    Atomics.store(this.ints, b, statusCode === 0 ? COMP_DONE : COMP_ERROR)
-    Atomics.notify(this.ints, b)
-  }
-
-  fail(slot: number, errorCode = 1): void {
-    this.complete(slot, errorCode | 0, 0)
-  }
-
-  state(slot: number): number {
-    return Atomics.load(this.ints, this.base(slot))
-  }
-
-  wait(slot: number, timeoutMs: number): GpuCompletionResult {
-    const b = this.base(slot)
-    const end = timeoutMs > 0 ? Date.now() + timeoutMs : Infinity
-    for (;;) {
-      const st = Atomics.load(this.ints, b)
-      if (st === COMP_DONE || st === COMP_ERROR) {
-        const code = Atomics.load(this.ints, b + 1)
-        const value = Atomics.load(this.ints, b + 2) >>> 0
-        return code === 0 && st === COMP_DONE
-          ? { status: "done", value }
-          : { status: "error", errorCode: code || 1, value }
-      }
-      if (st !== COMP_PENDING) {
-        return { status: "error", errorCode: 99 }
-      }
-      const rem = end === Infinity ? 30_000 : end - Date.now()
-      if (rem <= 0) {
-        return { status: "timeout" }
-      }
-      try {
-        Atomics.wait(this.ints, b, COMP_PENDING, Math.min(rem, 30_000))
-      } catch {
-        return { status: "timeout" }
-      }
     }
   }
 }

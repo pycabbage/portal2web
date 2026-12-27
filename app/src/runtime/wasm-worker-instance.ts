@@ -1,5 +1,4 @@
 import { WasmMemory, createBumpAllocator } from "../host/sdl/memory.ts"
-import type { HostAllocator } from "../host/sdl/memory.ts"
 import { SdlShim } from "../host/sdl/shim.ts"
 import { SdlSharedState } from "../host/sdl/sab.ts"
 import { SteamShim } from "../host/steam/shim.ts"
@@ -15,7 +14,7 @@ import {
 } from "./wasm-imports.ts"
 import type {
   HostCdeclFunction,
-  HostDirectFunction,
+  HostImportBindings,
   WasmImportPlan,
 } from "./wasm-imports.ts"
 import {
@@ -47,7 +46,8 @@ export interface WorkerTargetRuntime {
   hasInstance(): boolean
 }
 
-export interface WorkerInstanceInit extends SharedShimOptions {
+export interface WorkerInstanceInit
+  extends SharedShimOptions, HostImportBindings {
   readonly memory: WebAssembly.Memory
   readonly runtimeModule: WebAssembly.Module
   readonly targetModule: WebAssembly.Module
@@ -58,10 +58,6 @@ export interface WorkerInstanceInit extends SharedShimOptions {
   readonly hostStubSymbols?: ReadonlyArray<string>
   readonly configPtr?: number
   readonly scratchOffset?: number
-  readonly hostFunctions?: Readonly<Record<string, HostCdeclFunction>>
-  readonly hostAllocator?: HostAllocator
-  readonly sdlImports?: Readonly<Record<string, HostDirectFunction>>
-  readonly steamImports?: Readonly<Record<string, HostDirectFunction>>
   readonly importResolver?: WasmImportResolver
   readonly importPlan?: WasmImportPlan
   readonly liftedEntryExportName?: string
@@ -72,9 +68,6 @@ export interface WorkerInstanceInit extends SharedShimOptions {
 export interface WorkerInstanceResult {
   readonly runtimeInstance: WebAssembly.Instance
   readonly entryInstance: WebAssembly.Instance
-  readonly resolver: WasmImportResolver
-  readonly importPlan: WasmImportPlan
-  readonly d3d9Shim?: D3D9Shim
   readonly targets: ReadonlyArray<WorkerTargetRuntime>
   readonly hasAddress: (addr: number) => boolean
   readonly invokeAddress: (addr: number, arg: number, esp?: number) => number
@@ -312,9 +305,6 @@ export function instantiateWorkerInstance(
   return {
     runtimeInstance,
     entryInstance,
-    resolver,
-    importPlan: primary.importPlan,
-    ...(d3d9Shim ? { d3d9Shim } : null),
     targets,
     hasAddress: (a) => findTarget(a) !== null,
     invokeAddress,

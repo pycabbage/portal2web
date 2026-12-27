@@ -19,7 +19,7 @@ export function alignUp(v: number, align: number): number {
 export function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
 }
-export function isWasmFunction(
+function isWasmFunction(
   v: WebAssembly.ExportValue | undefined
 ): v is WasmNumberFunction {
   return typeof v === "function"
@@ -34,13 +34,7 @@ export function getWasmFunction(
   }
   return fn
 }
-export function hasWasmFunction(
-  inst: WebAssembly.Instance,
-  name: string
-): boolean {
-  return typeof inst.exports[name] === "function"
-}
-export function isMutableGlobal(
+function isMutableGlobal(
   v: WebAssembly.ExportValue | undefined
 ): v is WebAssembly.Global {
   return typeof v === "object" && v !== null && "value" in v

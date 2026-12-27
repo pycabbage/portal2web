@@ -7,8 +7,6 @@ import type {
 
 export interface HostOsFileSystem {
   readFileSync(path: string, offset?: number, length?: number): Uint8Array
-  statSync?(path: string): number | null
-  listPaths?(): ReadonlyArray<string>
   writeFileSync?(path: string, bytes: Uint8Array): void
 }
 export interface HostOsOptions {
@@ -20,11 +18,6 @@ export interface HostOsOptions {
   readonly clockNs?: (clockId: number) => bigint
   readonly writeStdio?: (fd: number, bytes: Uint8Array) => void
 }
-export interface HostOsProvider {
-  readonly imports: Readonly<Record<string, HostCdeclFunction>>
-  readonly symbols: ReadonlyArray<string>
-  readonly errno: () => number
-}
 type Ctx = HostImportContext
 interface Fd {
   key: string
@@ -35,11 +28,7 @@ interface Fd {
   dirty: boolean
   path: string
 }
-const [enc, dec, f32] = [
-  new TextEncoder(),
-  new TextDecoder(),
-  new DataView(new ArrayBuffer(4)),
-]
+const [enc, f32] = [new TextEncoder(), new DataView(new ArrayBuffer(4))]
 const E = { nf: 2, bad: 9, mem: 12, fault: 14, inv: 22 }
 const MATH: ReadonlyArray<readonly [string, (x: number, y: number) => number]> =
   [
@@ -67,13 +56,8 @@ function ok(c: Ctx, p: number, n: number): boolean {
   return n >= 0 && q <= c.view.byteLength && n >>> 0 <= c.view.byteLength - q
 }
 function rstr(c: Ctx, p: number, max = 1 << 20): string {
-  const [q, b] = [p >>> 0, c.view.bytes]
-  if (!q || q >= b.byteLength) {
-    return ""
-  }
-  const z = b.indexOf(0, q)
-  const end = Math.min(b.length, z < 0 ? b.length : z, q + max)
-  return dec.decode(b.subarray(q, end))
+  const q = p >>> 0
+  return q && q < c.view.byteLength ? c.view.readCString(q, max) : ""
 }
 function wstr(c: Ctx, p: number, x: string): boolean {
   const [d, q] = [enc.encode(x), p >>> 0]
@@ -154,7 +138,7 @@ function scan(c: Ctx, text: string, fp: number, va0: number): number {
   return got
 }
 
-export function createHostOsProvider(options: HostOsOptions): HostOsProvider {
+export function createHostOsProvider(options: HostOsOptions) {
   const { allocator, fs, env = {} } = options
   const imports = createHostLibcShims({ allocator, clockNs: options.clockNs })
   const files = new Map<string, Uint8Array>()
@@ -428,13 +412,5 @@ export function createHostOsProvider(options: HostOsOptions): HostOsProvider {
   }
   return {
     imports,
-    symbols: Object.keys(imports).sort(),
-    errno: () => lastErrno,
   }
-}
-
-export function createHostOsImports(
-  options: HostOsOptions
-): Record<string, HostCdeclFunction> {
-  return { ...createHostOsProvider(options).imports }
 }

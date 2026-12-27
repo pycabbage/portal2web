@@ -8,7 +8,6 @@ use crate::lift::{LiftCtx, LiftOne, max_funcs_trap};
 use crate::reloc::*;
 use crate::wasm::ExternRange;
 use std::collections::{BTreeMap, VecDeque};
-
 const SHN_ABS: u16 = 0xfff1;
 const STT_FUNC: u8 = 2;
 const STT_TLS: u8 = 6;
@@ -512,6 +511,7 @@ pub fn load_linked(inputs: &[LinkInput]) -> Result<LinkedImage, String> {
             unresolved,
         });
     }
+    ctor_entries.sort_by_key(|c| c.module == 0);
     let loaded = LoadedImage {
         base: image_base,
         addr_base: 0,

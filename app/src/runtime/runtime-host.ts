@@ -1,18 +1,13 @@
-import type { HostAllocator } from "../host/sdl/memory.ts"
 import type { WasmDataInitMode, WasmModuleEntry } from "../shared/manifest.ts"
 import { createSharedRuntimeLayout } from "./shared-memory-layout.ts"
 import type {
   LayoutSizingOptions,
   SharedRuntimeLayout,
 } from "./shared-memory-layout.ts"
-import { SharedJobQueue, ThreadTable } from "./thread-table.ts"
+import { SharedJobQueue } from "./thread-table.ts"
 import type { AddressRange, NormalizedLinkedModule } from "./multi-module.ts"
 import { WasmImportResolver, runtimeExportNameSet } from "./wasm-imports.ts"
-import type {
-  HostCdeclFunction,
-  HostDirectFunction,
-  WasmImportPlan,
-} from "./wasm-imports.ts"
+import type { HostImportBindings, WasmImportPlan } from "./wasm-imports.ts"
 import { instantiateWorkerInstance } from "./wasm-worker-instance.ts"
 import type {
   WorkerInstanceResult,
@@ -51,7 +46,7 @@ export interface RuntimeTargetInput {
 }
 
 export interface RuntimeHostOptions
-  extends LayoutSizingOptions, SharedShimOptions {
+  extends LayoutSizingOptions, SharedShimOptions, HostImportBindings {
   readonly runtimeWasm: WasmInput
   readonly targetWasm?: WasmInput
   readonly targetTargets?: ReadonlyArray<RuntimeTargetInput>
@@ -61,15 +56,10 @@ export interface RuntimeHostOptions
   readonly entryExportName?: string
   readonly clock?: (clockId: number) => bigint
   readonly layout?: SharedRuntimeLayout
-  readonly hostFunctions?: Readonly<Record<string, HostCdeclFunction>>
-  readonly hostAllocator?: HostAllocator
-  readonly sdlImports?: Readonly<Record<string, HostDirectFunction>>
-  readonly steamImports?: Readonly<Record<string, HostDirectFunction>>
   readonly importResolver?: WasmImportResolver
   readonly importPlan?: WasmImportPlan
   readonly targetMode?: "invoke" | "lifted"
   readonly liftedEntryExportName?: string
-  readonly targetBoot?: "none" | "immediate" | "deferred"
   readonly earlyMemoryInit?: boolean
   readonly memoryInitExport?: string
   readonly ctorsExport?: string
@@ -163,9 +153,7 @@ function parseOutbound(v: unknown): RuntimeWorkerOutbound | null {
 }
 
 export class RuntimeHost {
-  readonly memory: WebAssembly.Memory
   readonly layout: SharedRuntimeLayout
-  readonly threadTable: ThreadTable
   private readonly jobQueue: SharedJobQueue
   private readonly rtMod: WebAssembly.Module
   private readonly opts: RuntimeHostOptions
@@ -195,13 +183,6 @@ export class RuntimeHost {
     this.opts = opts
     this.rtMod = rtMod
     this.layout = layout
-    this.memory = layout.memory
-    this.threadTable = new ThreadTable(
-      layout.buffer,
-      layout.descBase,
-      layout.descCount,
-      layout.descStride
-    )
     this.jobQueue = new SharedJobQueue(
       layout.buffer,
       layout.jobQueueBase,
@@ -275,9 +256,6 @@ export class RuntimeHost {
       throw new Error(`p2w_runtime_init failed: ${rc}`)
     }
     this.resetStacks()
-    if ((opts.targetBoot ?? "none") === "immediate") {
-      this.initializeTargetOnce()
-    }
   }
 
   static async create(opts: RuntimeHostOptions): Promise<RuntimeHost> {
@@ -347,14 +325,6 @@ export class RuntimeHost {
         setEntryStackPointer(t.getInstance(), frame)
       }
     }
-  }
-
-  hasLiftedAddress(addr: number): boolean {
-    return this.inst.hasAddress(addr)
-  }
-  invokeLiftedAddress(addr: number, arg: number, esp?: number): number {
-    this.assertWait("invokeLiftedAddress")
-    return this.inst.invokeAddress(addr, arg, esp)
   }
 
   private selectSlot(
@@ -454,9 +424,6 @@ export class RuntimeHost {
   get workerErrors(): ReadonlyArray<RuntimeWorkerError> {
     return this.errList
   }
-  get poolReady(): boolean {
-    return this.started
-  }
   get workerSlotCount(): number {
     return this.workers.length
   }
@@ -476,28 +443,6 @@ export class RuntimeHost {
     )
   }
 
-  callRuntime(
-    exportName: string,
-    args: ReadonlyArray<number> = [],
-    inMainSlot = true
-  ): number {
-    this.assertWait(`callRuntime(${exportName})`)
-    const scratch = inMainSlot
-      ? this.mainFrame()
-      : this.layout.mainScratchOffset
-    this.resetStacks()
-    writeHostArgs(this.layout.ints, scratch, args)
-    try {
-      return (
-        Number(
-          getWasmFunction(this.inst.runtimeInstance, exportName)(scratch)
-        ) | 0
-      )
-    } finally {
-      this.resetStacks()
-    }
-  }
-
   async startPool(): Promise<void> {
     const o = this.opts
     if (this.started || o.poolSize === 0) {
@@ -512,7 +457,7 @@ export class RuntimeHost {
     }
     const baseMsg = {
       type: "init" as const,
-      memory: this.memory,
+      memory: l.memory,
       runtimeModule: this.rtMod,
       targetModule: primary.module,
       targets: this.inst.targets.map((t) => ({
@@ -533,7 +478,7 @@ export class RuntimeHost {
       entryExportName: o.entryExportName ?? "p2w_invoke",
       targetMode: o.targetMode ?? "invoke",
       liftedEntryExportName: o.liftedEntryExportName ?? "run",
-      unresolvedPolicy: this.inst.importPlan.unresolved.length
+      unresolvedPolicy: primary.importPlan.unresolved.length
         ? ("stub" as const)
         : ("error" as const),
       sdlShared: o.sdlShared,

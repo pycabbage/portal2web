@@ -366,6 +366,15 @@ fn lower_sse(insn: &Instruction) -> Result<Option<Op>, String> {
         }
         Movlhps => sse_xy!(insn, Shuffle { mask: MOVLH }, 16),
         Movhlps => sse_xy!(insn, Shuffle { mask: MOVHL }, 16),
+        Rcpps | Rsqrtps | Rsqrtss => {
+            need2(insn, "rcp/rsqrt operand count")?;
+            let sc = (m == Rsqrtss).then_some(4);
+            sse(SseOp::Recip {
+                dst: xmm_of(insn, 0)?,
+                src: sse_val(insn, 1, sc.unwrap_or(16))?,
+                scalar: sc.is_some(), rsqrt: m != Rcpps,
+            })
+        }
         Andps | Andpd | Pand => sse_xy!(insn, Logic { kind: L::And }, 16),
         Andnps | Andnpd | Pandn => sse_xy!(insn, Logic { kind: L::AndNot }, 16),
         Orps | Orpd | Por => sse_xy!(insn, Logic { kind: L::Or }, 16),
@@ -984,6 +993,10 @@ fn lower_generic(insn: &Instruction) -> Result<Option<Op>, String> {
         Std => Op::SetDf(true),
         Cpuid => Op::Cpuid,
         Rdtsc => Op::Rdtsc,
+        Ud2 => Op::Trap { reason: "ud2".into() },
+        Rdrand | Rdseed => Op::Rdrand {
+            dst: map_gpr(insn.op_register(0)).ok_or("rdrand dst")?,
+        },
         Bsr | Bsf => {
             let Val::Reg(dr) = val_of(insn, 0, None)? else {
                 return Err("bsr/bsf dst not reg".into());
@@ -1358,7 +1371,7 @@ impl<'a> LiftCtx<'a> {
             let t;
             loop {
                 if a == end {
-                    t = Term::Trap;
+                    t = Term::Ret { imm: 0 };
                     break;
                 }
                 if a < start || a > end {
