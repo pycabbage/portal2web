@@ -1,5 +1,8 @@
 import type { PerfStats } from "../shared/protocol"
 import {
+  GPU_CLEAR_COLOR,
+  GPU_CLEAR_DEPTH,
+  GPU_CLEAR_STENCIL,
   GPU_COMMAND_DATA_BYTES,
   GPU_COMMAND_DATA_OFFSET,
   GPU_OP_CLEAR,
@@ -32,13 +35,10 @@ import {
 } from "../shared/gpu-pipeline"
 import type {
   GpuBindGroupDesc,
-  GpuBindGroupEntryDesc,
-  GpuColorTargetDesc,
   GpuDrawPrimitivesDesc,
   GpuRenderPipelineDesc,
   GpuSamplerDesc,
-  GpuVertexAttributeDesc,
-  GpuVertexBufferLayoutDesc,
+  GpuStencilFaceDesc,
 } from "../shared/gpu-pipeline"
 import { prepareUploadView } from "../shared/gpu-upload"
 
@@ -48,101 +48,51 @@ export interface GpuTextureFormatLayout {
   readonly blockWidth: number
   readonly blockHeight: number
   readonly depth: boolean
-  /** Aspect used for texel copies (combined depth-stencil requires one aspect). */
   readonly copyAspect?: GPUTextureAspect
-  /** Aspect used for depth texture views/bindings of combined formats. */
   readonly viewAspect?: GPUTextureAspect
-  /** True when the WebGPU format requires the texture-compression-bc feature. */
   readonly requiresBcFeature?: boolean
 }
 
-function colorFormatLayout(
-  format: GPUTextureFormat,
-  bytesPerBlock: number
-): GpuTextureFormatLayout {
-  return { format, bytesPerBlock, blockWidth: 1, blockHeight: 1, depth: false }
-}
+// flags: 1=depth, 2=bc4x4, 4=stencil-copy-aspect
+const FMT_ROWS: ReadonlyArray<readonly [GPUTextureFormat, number, number?]> = [
+  ["rgba8unorm", 4],
+  ["bgra8unorm", 4],
+  ["r8unorm", 1],
+  ["rg8unorm", 2],
+  ["r16float", 2],
+  ["rg16float", 4],
+  ["rgba16float", 8],
+  ["r32float", 4],
+  ["rg32float", 8],
+  ["rgba32float", 16],
+  ["depth24plus", 4, 1],
+  ["depth32float", 4, 1],
+  ["depth24plus-stencil8", 4, 5],
+  ["bgra8unorm-srgb", 4],
+  ["rgba8unorm-srgb", 4],
+  ["rgb10a2unorm", 4],
+  ["depth16unorm", 2, 1],
+  ["bc1-rgba-unorm", 8, 2],
+  ["bc3-rgba-unorm", 16, 2],
+  ["bc5-rg-unorm", 16, 2],
+  ["bc2-rgba-unorm", 16, 2],
+]
 
-const TEXTURE_FORMATS: Readonly<Record<number, GpuTextureFormatLayout>> = {
-  0: colorFormatLayout("rgba8unorm", 4),
-  1: colorFormatLayout("bgra8unorm", 4),
-  2: colorFormatLayout("r8unorm", 1),
-  3: colorFormatLayout("rg8unorm", 2),
-  4: colorFormatLayout("r16float", 2),
-  5: colorFormatLayout("rg16float", 4),
-  6: colorFormatLayout("rgba16float", 8),
-  7: colorFormatLayout("r32float", 4),
-  8: colorFormatLayout("rg32float", 8),
-  9: colorFormatLayout("rgba32float", 16),
-  10: {
-    format: "depth24plus",
-    bytesPerBlock: 4,
-    blockWidth: 1,
-    blockHeight: 1,
-    depth: true,
-    copyAspect: "depth-only",
-  },
-  11: {
-    format: "depth32float",
-    bytesPerBlock: 4,
-    blockWidth: 1,
-    blockHeight: 1,
-    depth: true,
-    copyAspect: "depth-only",
-  },
-  12: {
-    format: "depth24plus-stencil8",
-    bytesPerBlock: 4,
-    blockWidth: 1,
-    blockHeight: 1,
-    depth: true,
-    copyAspect: "stencil-only",
-    viewAspect: "depth-only",
-  },
-  13: colorFormatLayout("bgra8unorm-srgb", 4),
-  14: colorFormatLayout("rgba8unorm-srgb", 4),
-  15: colorFormatLayout("rgb10a2unorm", 4),
-  16: {
-    format: "depth16unorm",
-    bytesPerBlock: 2,
-    blockWidth: 1,
-    blockHeight: 1,
-    depth: true,
-    copyAspect: "depth-only",
-  },
-  17: {
-    format: "bc1-rgba-unorm",
-    bytesPerBlock: 8,
-    blockWidth: 4,
-    blockHeight: 4,
-    depth: false,
-    requiresBcFeature: true,
-  },
-  18: {
-    format: "bc3-rgba-unorm",
-    bytesPerBlock: 16,
-    blockWidth: 4,
-    blockHeight: 4,
-    depth: false,
-    requiresBcFeature: true,
-  },
-  19: {
-    format: "bc5-rg-unorm",
-    bytesPerBlock: 16,
-    blockWidth: 4,
-    blockHeight: 4,
-    depth: false,
-    requiresBcFeature: true,
-  },
-}
+const TEXTURE_FORMATS: ReadonlyArray<GpuTextureFormatLayout> = FMT_ROWS.map(
+  ([format, bytesPerBlock, f = 0]) => ({
+    format,
+    bytesPerBlock,
+    blockWidth: f & 2 ? 4 : 1,
+    blockHeight: f & 2 ? 4 : 1,
+    depth: (f & 1) !== 0,
+    ...(f & 1 ? { copyAspect: f & 4 ? "stencil-only" : "depth-only" } : null),
+    ...(f & 4 ? { viewAspect: "depth-only" } : null),
+    ...(f & 2 ? { requiresBcFeature: true } : null),
+  })
+)
 
-/**
- * Explicit fallback policy for unknown GPU texture format codes: report the
- * unknown code via onError, then create rgba8unorm so later commands fail in a
- * predictable/recoverable way instead of silently aliasing another format.
- */
 export const UNKNOWN_TEXTURE_FORMAT_FALLBACK: GPUTextureFormat = "rgba8unorm"
-const UNKNOWN_TEXTURE_FORMAT_LAYOUT: GpuTextureFormatLayout = {
+const UNKNOWN_LAYOUT: GpuTextureFormatLayout = {
   format: UNKNOWN_TEXTURE_FORMAT_FALLBACK,
   bytesPerBlock: 4,
   blockWidth: 1,
@@ -150,7 +100,9 @@ const UNKNOWN_TEXTURE_FORMAT_LAYOUT: GpuTextureFormatLayout = {
   depth: false,
 }
 
-export function gpuTextureFormatLayout(code: number): GpuTextureFormatLayout | null {
+export function gpuTextureFormatLayout(
+  code: number
+): GpuTextureFormatLayout | null {
   return TEXTURE_FORMATS[code >>> 0] ?? null
 }
 
@@ -164,42 +116,35 @@ export interface GpuTextureWriteLayout {
 
 export function computeGpuTextureWriteLayout(
   layout: GpuTextureFormatLayout,
-  width: number,
-  height: number
+  w: number,
+  h: number
 ): GpuTextureWriteLayout {
-  const safeWidth = Math.max(1, Math.floor(width))
-  const safeHeight = Math.max(1, Math.floor(height))
-  const blocksX = Math.max(1, Math.ceil(safeWidth / layout.blockWidth))
-  const blocksY = Math.max(1, Math.ceil(safeHeight / layout.blockHeight))
-  const tightBytesPerRow = blocksX * layout.bytesPerBlock
-  const requiresStaging = blocksY > 1 && tightBytesPerRow % 256 !== 0
-  const bytesPerRow = requiresStaging ? Math.ceil(tightBytesPerRow / 256) * 256 : tightBytesPerRow
+  const bx = Math.max(
+    1,
+    Math.ceil(Math.max(1, Math.floor(w)) / layout.blockWidth)
+  )
+  const by = Math.max(
+    1,
+    Math.ceil(Math.max(1, Math.floor(h)) / layout.blockHeight)
+  )
+  const tight = bx * layout.bytesPerBlock
+  const staging = by > 1 && tight % 256 !== 0
   return {
-    bytesPerRow,
-    rowsPerImage: blocksY,
-    tightBytesPerRow,
-    tightByteLength: tightBytesPerRow * blocksY,
-    requiresStaging,
+    bytesPerRow: staging ? Math.ceil(tight / 256) * 256 : tight,
+    rowsPerImage: by,
+    tightBytesPerRow: tight,
+    tightByteLength: tight * by,
+    requiresStaging: staging,
   }
 }
 
-export function srgbVariantOfFormat(format: GPUTextureFormat): GPUTextureFormat | null {
-  if (format === "bgra8unorm") {
+export function srgbVariantOfFormat(
+  fmt: GPUTextureFormat
+): GPUTextureFormat | null {
+  if (fmt === "bgra8unorm") {
     return "bgra8unorm-srgb"
   }
-  if (format === "rgba8unorm") {
-    return "rgba8unorm-srgb"
-  }
-  return null
-}
-
-export interface GpuViewportLike {
-  readonly x: number
-  readonly y: number
-  readonly width: number
-  readonly height: number
-  readonly minDepth?: number
-  readonly maxDepth?: number
+  return fmt === "rgba8unorm" ? "rgba8unorm-srgb" : null
 }
 
 export interface GpuScissorLike {
@@ -209,143 +154,82 @@ export interface GpuScissorLike {
   readonly height: number
 }
 
-export interface ClampedGpuViewport {
-  readonly x: number
-  readonly y: number
-  readonly width: number
-  readonly height: number
+export interface GpuViewportLike extends GpuScissorLike {
+  readonly minDepth?: number
+  readonly maxDepth?: number
+}
+
+export interface ClampedGpuViewport extends GpuScissorLike {
   readonly minDepth: number
   readonly maxDepth: number
 }
 
-function clampFiniteInt(value: number, min: number, max: number): number {
-  if (!Number.isFinite(value)) {
-    return min
+function clamp(v: number, lo: number, hi: number, floor = true): number {
+  if (!Number.isFinite(v)) {
+    return lo
   }
-  return Math.min(max, Math.max(min, Math.floor(value)))
+  return Math.min(hi, Math.max(lo, floor ? Math.floor(v) : v))
 }
 
-export function clampViewportToTarget(
-  viewport: GpuViewportLike,
-  targetWidth: number,
-  targetHeight: number
-): ClampedGpuViewport {
-  const boundWidth = Math.max(1, Number.isFinite(targetWidth) ? Math.floor(targetWidth) : 1)
-  const boundHeight = Math.max(1, Number.isFinite(targetHeight) ? Math.floor(targetHeight) : 1)
-  const x = clampFiniteInt(viewport.x, 0, boundWidth - 1)
-  const y = clampFiniteInt(viewport.y, 0, boundHeight - 1)
-  const rawWidth = Number.isFinite(viewport.width) ? Math.floor(viewport.width) : 1
-  const rawHeight = Number.isFinite(viewport.height) ? Math.floor(viewport.height) : 1
-  const width = Math.max(1, Math.min(Math.max(1, rawWidth), boundWidth - x))
-  const height = Math.max(1, Math.min(Math.max(1, rawHeight), boundHeight - y))
-  const rawMinDepth = viewport.minDepth ?? 0
-  const rawMaxDepth = viewport.maxDepth ?? 1
-  const clampedMinDepth = Math.min(1, Math.max(0, Number.isFinite(rawMinDepth) ? rawMinDepth : 0))
-  const clampedMaxDepth = Math.min(1, Math.max(0, Number.isFinite(rawMaxDepth) ? rawMaxDepth : 1))
-  // WebGPU requires minDepth <= maxDepth; swap reversed ranges rather than
-  // emitting an invalid setViewport call.
-  const minDepth = Math.min(clampedMinDepth, clampedMaxDepth)
-  const maxDepth = Math.max(clampedMinDepth, clampedMaxDepth)
-  return { x, y, width, height, minDepth, maxDepth }
+function posInt(v: number): number {
+  return Math.max(1, Number.isFinite(v) ? Math.floor(v) : 1)
 }
 
 export function clampScissorRectToTarget(
-  rect: GpuScissorLike,
-  targetWidth: number,
-  targetHeight: number
+  r: GpuScissorLike,
+  tw: number,
+  th: number
 ): GpuScissorLike {
-  const boundWidth = Math.max(1, Number.isFinite(targetWidth) ? Math.floor(targetWidth) : 1)
-  const boundHeight = Math.max(1, Number.isFinite(targetHeight) ? Math.floor(targetHeight) : 1)
-  const x = clampFiniteInt(rect.x, 0, boundWidth - 1)
-  const y = clampFiniteInt(rect.y, 0, boundHeight - 1)
-  const rawWidth = Number.isFinite(rect.width) ? Math.floor(rect.width) : 1
-  const rawHeight = Number.isFinite(rect.height) ? Math.floor(rect.height) : 1
-  const width = Math.max(1, Math.min(Math.max(1, rawWidth), boundWidth - x))
-  const height = Math.max(1, Math.min(Math.max(1, rawHeight), boundHeight - y))
-  return { x, y, width, height }
+  const [bw, bh] = [posInt(tw), posInt(th)]
+  const [x, y] = [clamp(r.x, 0, bw - 1), clamp(r.y, 0, bh - 1)]
+  return {
+    x,
+    y,
+    width: Math.min(posInt(r.width), bw - x),
+    height: Math.min(posInt(r.height), bh - y),
+  }
 }
 
-// Canvas renders always use depth24plus; offscreen depth/stencil render
-// targets are not attached yet (only the on-screen canvas color/depth pair).
-const CANVAS_DEPTH_FORMAT: GPUTextureFormat = "depth24plus"
+export function clampViewportToTarget(
+  vp: GpuViewportLike,
+  tw: number,
+  th: number
+): ClampedGpuViewport {
+  const base = clampScissorRectToTarget(vp, tw, th)
+  const d0 = clamp(vp.minDepth ?? 0, 0, 1, false)
+  const d1 = clamp(vp.maxDepth ?? 1, 0, 1, false)
+  return { ...base, minDepth: Math.min(d0, d1), maxDepth: Math.max(d0, d1) }
+}
 
-interface GpuTextureRecord {
+const CANVAS_DEPTH: GPUTextureFormat = "depth24plus"
+const DEPTH_FMTS = new Set<GPUTextureFormat>([
+  "depth24plus",
+  "depth24plus-stencil8",
+  "depth32float",
+  "depth16unorm",
+])
+const DEC = new TextDecoder()
+const f32View = new DataView(new ArrayBuffer(4))
+
+interface TexRec {
   readonly texture: GPUTexture
   readonly layout: GpuTextureFormatLayout
-  readonly width: number
-  readonly height: number
-  readonly mipLevelCount: number
+  readonly w: number
+  readonly h: number
+  readonly mips: number
 }
 
-interface GpuPipelineRecord {
+interface PipeRec {
   readonly pipeline: GPURenderPipeline
   readonly hasDepth: boolean
-  readonly colorFormat: GPUTextureFormat | null
+  readonly colorFmt: GPUTextureFormat | null
+  readonly depthFmt: GPUTextureFormat | null
 }
 
-function isNonNegativeInteger(value: unknown): value is number {
-  return (
-    typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value >= 0
-  )
-}
-
-function isPositiveInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value > 0
-}
-
-function requireNonNegativeInteger(value: unknown, label: string): number {
-  if (!isNonNegativeInteger(value)) {
-    throw new Error(`${label} must be a non-negative integer (got ${String(value)})`)
-  }
-  return value
-}
-
-function isValidAddressMode(value: unknown): boolean {
-  return value === "clamp-to-edge" || value === "repeat" || value === "mirror-repeat"
-}
-
-function isValidFilter(value: unknown): boolean {
-  return value === "nearest" || value === "linear"
-}
-
-function validateSamplerDescriptor(desc: GpuSamplerDesc): void {
-  for (const [name, value] of [
-    ["addressModeU", desc.addressModeU],
-    ["addressModeV", desc.addressModeV],
-    ["addressModeW", desc.addressModeW],
-  ] as const) {
-    if (value !== undefined && !isValidAddressMode(value)) {
-      throw new Error(`createSampler: invalid ${name} ${String(value)}`)
-    }
-  }
-  for (const [name, value] of [
-    ["magFilter", desc.magFilter],
-    ["minFilter", desc.minFilter],
-    ["mipmapFilter", desc.mipmapFilter],
-  ] as const) {
-    if (value !== undefined && !isValidFilter(value)) {
-      throw new Error(`createSampler: invalid ${name} ${String(value)}`)
-    }
-  }
-  const lodMin = desc.lodMinClamp
-  const lodMax = desc.lodMaxClamp
-  if (lodMin !== undefined && (!Number.isFinite(lodMin) || lodMin < 0 || lodMin > 32)) {
-    throw new Error(`createSampler: lodMinClamp out of range [0, 32]: ${String(lodMin)}`)
-  }
-  if (lodMax !== undefined && (!Number.isFinite(lodMax) || lodMax < 0 || lodMax > 32)) {
-    throw new Error(`createSampler: lodMaxClamp out of range [0, 32]: ${String(lodMax)}`)
-  }
-  if (lodMin !== undefined && lodMax !== undefined && lodMin > lodMax) {
-    throw new Error(`createSampler: lodMinClamp ${lodMin} > lodMaxClamp ${lodMax}`)
-  }
-  if (
-    desc.maxAnisotropy !== undefined &&
-    (!Number.isInteger(desc.maxAnisotropy) || desc.maxAnisotropy < 1 || desc.maxAnisotropy > 16)
-  ) {
-    throw new Error(
-      `createSampler: maxAnisotropy out of range [1, 16]: ${String(desc.maxAnisotropy)}`
-    )
-  }
+interface DepthAtt {
+  readonly view: GPUTextureView
+  readonly format: GPUTextureFormat
+  readonly key: string
 }
 
 export type GpuUploadMode = "shared" | "copy" | "n/a"
@@ -369,1669 +253,1172 @@ export interface RenderExecutorOptions {
   readonly onError?: (error: unknown) => void
 }
 
-function unpackRgba(packed: number): readonly [number, number, number, number] {
-  const value = packed >>> 0
-  return [(value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff]
+function req<T>(v: T | null | undefined, msg: string): T {
+  if (v === undefined || v === null) {
+    throw new Error(msg)
+  }
+  return v
 }
 
-function makePerfState(
-  onPerf: (perf: PerfStats) => void,
+function stencilFace(
+  v: GpuStencilFaceDesc | undefined
+): GPUDepthStencilState["stencilFront"] {
+  return v
+    ? {
+        compare: v.compare ?? "always",
+        failOp: v.failOp ?? "keep",
+        depthFailOp: v.depthFailOp ?? "keep",
+        passOp: v.passOp ?? "keep",
+      }
+    : undefined
+}
+
+function depthF32(bits: number): number {
+  f32View.setUint32(0, bits >>> 0, true)
+  return f32View.getFloat32(0, true)
+}
+
+function unpackRgba(p: number): readonly [number, number, number, number] {
+  const v = p >>> 0
+  return [(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff]
+}
+
+function checkBuf(
+  buf: GPUBuffer,
+  off: number,
+  sz: number | undefined,
+  lbl: string
+): void {
+  const bad =
+    !Number.isInteger(off) ||
+    off < 0 ||
+    off > buf.size ||
+    (sz !== undefined &&
+      (!Number.isInteger(sz) || sz <= 0 || off + sz > buf.size))
+  if (bad) {
+    throw new RangeError(`${lbl}: buffer range out of bounds`)
+  }
+}
+
+function makePerf(
+  onPerf: (p: PerfStats) => void,
   backend: PerfStats["backend"],
   deviceLabel: string | null,
   uploadMode: GpuUploadMode,
-  width: number,
-  height: number
+  w: number,
+  h: number
 ) {
   let frames = 0
-  let windowFrames = 0
-  let windowStart = performance.now()
-  let lastFrameTime = windowStart
-  let windowFrameMs = 0
-  return {
-    frame(now: number, getWidth: () => number, getHeight: () => number) {
-      const delta = frames === 0 ? 0 : now - lastFrameTime
-      lastFrameTime = now
-      frames += 1
-      windowFrames += 1
-      windowFrameMs += delta
-      const elapsed = now - windowStart
-      if (elapsed >= 500) {
-        onPerf({
-          backend,
-          fps: Math.round(((windowFrames * 1000) / elapsed) * 10) / 10,
-          frameMs: Math.round((windowFrameMs / windowFrames) * 100) / 100,
-          frames,
-          width: getWidth(),
-          height: getHeight(),
-          deviceLabel,
-          uploadMode,
-        })
-        windowStart = now
-        windowFrames = 0
-        windowFrameMs = 0
-      }
-    },
-    initial() {
+  let wf = 0
+  let ws = performance.now()
+  let last = ws
+  let wms = 0
+  const base = { backend, deviceLabel, uploadMode }
+  onPerf({ ...base, fps: 0, frameMs: 0, frames: 0, width: w, height: h })
+  return (now: number, cw: number, ch: number): void => {
+    wms += frames === 0 ? 0 : now - last
+    last = now
+    frames += 1
+    wf += 1
+    const el = now - ws
+    if (el >= 500) {
       onPerf({
-        backend,
-        fps: 0,
-        frameMs: 0,
-        frames: 0,
-        width,
-        height,
-        deviceLabel,
-        uploadMode,
+        ...base,
+        fps: Math.round(((wf * 1000) / el) * 10) / 10,
+        frameMs: Math.round((wms / wf) * 100) / 100,
+        frames,
+        width: cw,
+        height: ch,
       })
-    },
-    frameCount() {
-      return frames
-    },
+      ws = now
+      wf = 0
+      wms = 0
+    }
   }
 }
 
-interface RingPump {
-  start(): void
-  destroy(): void
-}
-
-function createRingPump(options: {
-  readonly consumer: GpuCommandRingConsumer
-  readonly process: (descriptor: GpuCommandDescriptor) => void
-  readonly hasPendingAsync: () => boolean
-  readonly onError: (error: unknown) => void
-  readonly parkTimeoutMs?: number
-}): RingPump {
+function createRingPump(
+  consumer: GpuCommandRingConsumer,
+  process: (d: GpuCommandDescriptor) => void,
+  hasPending: () => boolean,
+  onError: (err: unknown) => void
+) {
   let running = false
   let timer: ReturnType<typeof setTimeout> | null = null
   let rafId: number | null = null
-  const parkTimeoutMs = options.parkTimeoutMs ?? 8
 
-  const scheduleTimeout = (delayMs: number): void => {
-    if (!running) {
-      return
-    }
-    timer = setTimeout(() => {
-      timer = null
-      slice()
-    }, delayMs)
-  }
-
-  const scheduleFrame = (): void => {
-    if (!running) {
-      return
-    }
-    if (typeof requestAnimationFrame === "function") {
-      rafId = requestAnimationFrame(() => {
-        rafId = null
+  function sched(ms: number): void {
+    if (running) {
+      timer = setTimeout(() => {
+        timer = null
         slice()
-      })
-    } else {
-      scheduleTimeout(0)
+      }, ms)
     }
   }
 
-  const slice = (): void => {
+  function slice(): void {
     if (!running) {
       return
     }
     let presented = false
     try {
       while (running) {
-        const observedSequence = options.consumer.sequence
-        const processed = options.consumer.drain((descriptor) => {
-          if (descriptor.opcode === GPU_OP_PRESENT) {
-            presented = true
-          }
+        const seq = consumer.sequence
+        const n = consumer.drain((d) => {
+          presented ||= d.opcode === GPU_OP_PRESENT
           try {
-            options.process(descriptor)
+            process(d)
           } catch (error) {
-            options.onError(error)
+            onError(error)
           }
         })
         if (!running) {
           return
         }
-        if (processed > 0) {
-          if (options.hasPendingAsync()) {
-            // Yield to the event loop so mapAsync/onSubmittedWorkDone promises can settle.
-            scheduleTimeout(0)
-            return
-          }
-          if (presented) {
-            // Yield so the OffscreenCanvas compositor can present the submitted frame.
-            scheduleFrame()
-            return
-          }
-          continue
-        }
-        if (options.hasPendingAsync()) {
-          scheduleTimeout(0)
+        if (hasPending()) {
+          sched(0)
           return
         }
-        // Ring empty: park on the cache-line isolated sequence futex until the
-        // producer bumps/notifies it (or the short timeout expires).
-        options.consumer.waitForSequence(observedSequence, parkTimeoutMs)
-        if (options.consumer.hasCommands()) {
+        if (n > 0) {
+          if (presented) {
+            if (typeof requestAnimationFrame === "function") {
+              rafId = requestAnimationFrame(() => {
+                rafId = null
+                slice()
+              })
+            } else {
+              sched(0)
+            }
+            return
+          }
           continue
         }
-        scheduleTimeout(0)
-        return
+        consumer.waitForSequence(seq, 8)
+        if (!consumer.hasCommands()) {
+          sched(0)
+          return
+        }
       }
     } catch (error) {
-      options.onError(error)
-      scheduleTimeout(0)
+      onError(error)
+      sched(0)
     }
   }
 
   return {
-    start() {
-      if (running) {
-        return
+    start(): void {
+      if (!running) {
+        running = true
+        slice()
       }
-      running = true
-      slice()
     },
-    destroy() {
+    destroy(): void {
       running = false
       if (timer !== null) {
         clearTimeout(timer)
         timer = null
       }
-      if (rafId !== null) {
-        if (typeof cancelAnimationFrame === "function") {
-          cancelAnimationFrame(rafId)
-        }
-        rafId = null
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId)
       }
+      rafId = null
     },
   }
 }
 
-const TRIANGLE_WGSL = `
-struct VertexInput {
-  @location(0) position: vec2<f32>,
-  @location(1) color: vec4<f32>,
-}
-struct VertexOutput {
-  @builtin(position) position: vec4<f32>,
-  @location(0) color: vec4<f32>,
-}
-@vertex
-fn vs(input: VertexInput) -> VertexOutput {
-  var out: VertexOutput;
-  out.position = vec4<f32>(input.position, 0.0, 1.0);
-  out.color = input.color;
-  return out;
-}
-@fragment
-fn fs(input: VertexOutput) -> @location(0) vec4<f32> {
-  return input.color;
-}
-`
+const DEMO_WGSL = `struct V{@location(0) p:vec2<f32>,@location(1) c:vec4<f32>}
+struct O{@builtin(position) p:vec4<f32>,@location(0) c:vec4<f32>}
+@vertex fn vs(i:V)->O{return O(vec4<f32>(i.p,0.,1.),i.c);}
+@fragment fn fs(i:O)->@location(0) vec4<f32>{return i.c;}`
 
-const VERTEX_STRIDE_BYTES = 24
-
-function buildDemoTriangle(offsetX = 0): Float32Array {
-  // position (vec2) + color (vec4), matching TRIANGLE_WGSL's vertex layout.
-  return new Float32Array([
-    offsetX + 0.0,
-    0.55,
-    1.0,
-    0.42,
-    0.24,
-    1.0,
-    offsetX - 0.55,
-    -0.45,
-    0.32,
-    0.78,
-    1.0,
-    1.0,
-    offsetX + 0.55,
-    -0.45,
-    1.0,
-    0.82,
-    0.28,
-    1.0,
-  ])
-}
-
-async function detectSharedBufferSourceSupport(device: GPUDevice): Promise<boolean> {
-  let buffer: GPUBuffer | null = null
-  let texture: GPUTexture | null = null
+async function probeSabUpload(dev: GPUDevice): Promise<boolean> {
+  let b: GPUBuffer | null = null
+  let t: GPUTexture | null = null
   try {
-    const sab = new SharedArrayBuffer(256)
-    const view = new Uint8Array(sab)
-    buffer = device.createBuffer({
-      size: 16,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-    })
-    device.queue.writeBuffer(buffer, 0, view.subarray(0, 16))
-    texture = device.createTexture({
+    const v = new Uint8Array(new SharedArrayBuffer(256))
+    b = dev.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST })
+    dev.queue.writeBuffer(b, 0, v.subarray(0, 16))
+    t = dev.createTexture({
       size: { width: 1, height: 1 },
       format: "rgba8unorm",
-      usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
+      usage: GPUTextureUsage.COPY_DST,
     })
-    device.queue.writeTexture(
-      { texture },
-      view.subarray(0, 4),
+    dev.queue.writeTexture(
+      { texture: t },
+      v.subarray(0, 4),
       { offset: 0, bytesPerRow: 4, rowsPerImage: 1 },
       { width: 1, height: 1 }
     )
     return true
   } catch (error) {
-    console.warn(
-      "SAB-backed ArrayBufferView rejected by GPUQueue.writeBuffer/writeTexture; falling back to non-shared copies:",
-      error
-    )
+    console.warn("SAB-backed upload rejected; using copy fallback:", error)
     return false
   } finally {
-    buffer?.destroy()
-    texture?.destroy()
+    b?.destroy()
+    t?.destroy()
   }
-}
-
-async function createDemoPipeline(
-  device: GPUDevice,
-  format: GPUTextureFormat
-): Promise<GPURenderPipeline> {
-  const shader = device.createShaderModule({ code: TRIANGLE_WGSL })
-  const descriptor: GPURenderPipelineDescriptor = {
-    layout: "auto",
-    vertex: {
-      module: shader,
-      entryPoint: "vs",
-      buffers: [
-        {
-          arrayStride: VERTEX_STRIDE_BYTES,
-          attributes: [
-            { shaderLocation: 0, offset: 0, format: "float32x2" },
-            { shaderLocation: 1, offset: 8, format: "float32x4" },
-          ],
-        },
-      ],
-    },
-    fragment: {
-      module: shader,
-      entryPoint: "fs",
-      targets: [{ format }],
-    },
-    primitive: { topology: "triangle-list" },
-  }
-  if (typeof device.createRenderPipelineAsync === "function") {
-    return await device.createRenderPipelineAsync(descriptor)
-  }
-  return device.createRenderPipeline(descriptor)
 }
 
 async function createWebGpuExecutor(
-  options: RenderExecutorOptions
+  opts: RenderExecutorOptions
 ): Promise<RenderExecutor | null> {
-  if (typeof navigator === "undefined" || !("gpu" in navigator)) {
+  if (typeof navigator === "undefined" || !navigator.gpu) {
     return null
   }
   const gpu = navigator.gpu
-  if (!gpu) {
-    return null
-  }
-  let device: GPUDevice | null = null
+  let dev: GPUDevice | null = null
   try {
     const adapter = await gpu.requestAdapter()
     if (!adapter) {
       return null
     }
-    const requiredFeatures: Array<GPUFeatureName> = []
-    if (adapter.features.has("texture-compression-bc")) {
-      requiredFeatures.push("texture-compression-bc")
-    }
-    if (adapter.features.has("shader-f16")) {
-      requiredFeatures.push("shader-f16")
-    }
-    const gpuDevice = await adapter.requestDevice({ requiredFeatures })
-    device = gpuDevice
+    const feats = (["texture-compression-bc", "shader-f16"] as const).filter(
+      (f) => adapter.features.has(f)
+    )
+    const d = await adapter.requestDevice({ requiredFeatures: feats })
+    dev = d
     const info = adapter.info
-    const labelParts: Array<string> = []
-    for (const value of [info?.vendor, info?.architecture, info?.device, info?.description]) {
-      const trimmed = value?.trim()
-      if (trimmed) {
-        labelParts.push(trimmed)
+    const parts: Array<string> = []
+    for (const s of [
+      info?.vendor,
+      info?.architecture,
+      info?.device,
+      info?.description,
+    ]) {
+      if (s?.trim()) {
+        parts.push(s.trim())
       }
     }
-    const deviceLabel = labelParts.length > 0 ? labelParts.join("/") : null
-    const format = gpu.getPreferredCanvasFormat()
-    const canvasSrgbFormat = srgbVariantOfFormat(format)
-    const sharedBufferSourceSupported = await detectSharedBufferSourceSupport(gpuDevice)
-    const pipeline = await createDemoPipeline(gpuDevice, format)
-    const context = options.canvas.getContext("webgpu")
-    if (!context) {
-      gpuDevice.destroy()
+    const label = parts.length > 0 ? parts.join("/") : null
+    const fmt = gpu.getPreferredCanvasFormat()
+    const srgbFmt = srgbVariantOfFormat(fmt)
+    const sabOk = await probeSabUpload(d)
+    const demoMod = d.createShaderModule({ code: DEMO_WGSL })
+    const demoDesc: GPURenderPipelineDescriptor = {
+      layout: "auto",
+      vertex: {
+        module: demoMod,
+        entryPoint: "vs",
+        buffers: [
+          {
+            arrayStride: 24,
+            attributes: [
+              { shaderLocation: 0, offset: 0, format: "float32x2" },
+              { shaderLocation: 1, offset: 8, format: "float32x4" },
+            ],
+          },
+        ],
+      },
+      fragment: {
+        module: demoMod,
+        entryPoint: "fs",
+        targets: [{ format: fmt }],
+      },
+      primitive: { topology: "triangle-list" },
+    }
+    const demoPipe =
+      typeof d.createRenderPipelineAsync === "function"
+        ? await d.createRenderPipelineAsync(demoDesc)
+        : d.createRenderPipeline(demoDesc)
+    const rawCtx = opts.canvas.getContext("webgpu")
+    if (!rawCtx) {
+      d.destroy()
       return null
     }
-    let currentWidth = options.width
-    let currentHeight = options.height
-    if (options.canvas.width !== currentWidth || options.canvas.height !== currentHeight) {
-      options.canvas.width = currentWidth
-      options.canvas.height = currentHeight
-    }
-    const configureCanvas = (): void => {
-      context.configure({
-        device: gpuDevice,
-        format,
+    const ctx = rawCtx
+    let [curW, curH] = [opts.width, opts.height]
+    opts.canvas.width = curW
+    opts.canvas.height = curH
+    function cfgCanvas(): void {
+      ctx.configure({
+        device: d,
+        format: fmt,
         alphaMode: "opaque",
-        ...(canvasSrgbFormat ? { viewFormats: [canvasSrgbFormat] } : null),
+        ...(srgbFmt ? { viewFormats: [srgbFmt] } : null),
       })
     }
-    configureCanvas()
-    const uploadMode: GpuUploadMode = sharedBufferSourceSupported ? "shared" : "copy"
-    const onError =
-      options.onError ?? ((error: unknown) => console.error("render executor error:", error))
-    const perf = makePerfState(
-      options.onPerf,
+    cfgCanvas()
+
+    const uploadMode: GpuUploadMode = sabOk ? "shared" : "copy"
+    const onErr =
+      opts.onError ?? ((e: unknown) => console.error("render error:", e))
+    const perfFrame = makePerf(
+      opts.onPerf,
       "webgpu",
-      deviceLabel,
+      label,
       uploadMode,
-      currentWidth,
-      currentHeight
+      curW,
+      curH
     )
-    perf.initial()
+    const consumer = new GpuCommandRingConsumer(opts.gpuCommands)
+    const doneTbl = new GpuCompletionTable(opts.gpuCommands)
+    const bufs = new Map<number, GPUBuffer>()
+    const texs = new Map<number, TexRec>()
+    const mods = new Map<number, GPUShaderModule>()
+    const pipes = new Map<number, PipeRec>()
+    const samps = new Map<number, GPUSampler>()
+    const bgs = new Map<number, GPUBindGroup>()
+    const maxBG = Math.max(1, d.limits.maxBindGroups || 4)
+    const maxVB = Math.max(1, d.limits.maxVertexBuffers || 8)
+    let wasmMem: WebAssembly.Memory | null = null
+    let pending = 0
+    let enc: GPUCommandEncoder | null = null
+    let fTex: GPUTexture | null = null
+    let fView: GPUTextureView | null = null
+    const fViews = new Map<GPUTextureFormat, GPUTextureView>()
+    let pass: GPURenderPassEncoder | null = null
+    let passDepth = false
+    let passFmt: GPUTextureFormat | null = null
+    let passKey: string | null = null
+    let dTex: GPUTexture | null = null
+    let dView: GPUTextureView | null = null
+    const dPending = new Map<string, { d: boolean; s: boolean }>()
+    const impDepths = new Map<
+      string,
+      { t: GPUTexture; v: GPUTextureView; f: GPUTextureFormat }
+    >()
 
-    const consumer = new GpuCommandRingConsumer(options.gpuCommands)
-    const completions = new GpuCompletionTable(options.gpuCommands)
-    const buffers = new Map<number, GPUBuffer>()
-    const textures = new Map<number, GpuTextureRecord>()
-    const shaderModules = new Map<number, GPUShaderModule>()
-    const pipelines = new Map<number, GpuPipelineRecord>()
-    const samplers = new Map<number, GPUSampler>()
-    const bindGroups = new Map<number, GPUBindGroup>()
-    const maxBindGroups = Math.max(1, gpuDevice.limits.maxBindGroups || 4)
-    const maxVertexBuffers = Math.max(1, gpuDevice.limits.maxVertexBuffers || 8)
-    let sharedMemory: WebAssembly.Memory | null = null
-    let pendingAsync = 0
-    let frameEncoder: GPUCommandEncoder | null = null
-    let frameTexture: GPUTexture | null = null
-    let frameView: GPUTextureView | null = null
-    const frameViews = new Map<GPUTextureFormat, GPUTextureView>()
-    let activePass: GPURenderPassEncoder | null = null
-    let activePassHasDepth = false
-    let activePassColorFormat: GPUTextureFormat | null = null
-    let depthTexture: GPUTexture | null = null
-    let depthView: GPUTextureView | null = null
-    let depthNeedsClear = true
-
-    const builtInVertices = new Uint8Array(buildDemoTriangle().buffer)
-    const builtInVertexBuffer = gpuDevice.createBuffer({
-      size: builtInVertices.byteLength,
+    const demoData = new Float32Array([
+      0, 0.55, 1, 0.42, 0.24, 1, -0.55, -0.45, 0.32, 0.78, 1, 1, 0.55, -0.45, 1,
+      0.82, 0.28, 1,
+    ])
+    const demoVb = d.createBuffer({
+      size: demoData.byteLength,
       usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
     })
-    gpuDevice.queue.writeBuffer(builtInVertexBuffer, 0, builtInVertices)
+    d.queue.writeBuffer(demoVb, 0, demoData)
 
-    const resolveSourceView = (
-      space: number,
-      sourceOffset: number,
-      byteLength: number
-    ): Uint8Array => {
-      if (byteLength <= 0) {
+    function srcBytes(space: number, off: number, len: number): Uint8Array {
+      if (len <= 0) {
         return new Uint8Array(0)
       }
       if (space === GPU_SPACE_WASM_MEMORY) {
-        if (!sharedMemory) {
-          throw new Error("gpu write references shared wasm memory before attachMemory")
+        const mem = req(wasmMem, "wasm memory not attached")
+        if (off + len > mem.buffer.byteLength) {
+          throw new RangeError("wasm source out of bounds")
         }
-        const backing = sharedMemory.buffer
-        if (sourceOffset + byteLength > backing.byteLength) {
-          throw new RangeError(
-            `shared wasm source out of bounds: [${sourceOffset}, ${sourceOffset + byteLength}) > ${backing.byteLength}`
-          )
-        }
-        return new Uint8Array(backing, sourceOffset, byteLength)
+        return new Uint8Array(mem.buffer, off, len)
       }
-      if (sourceOffset + byteLength > GPU_COMMAND_DATA_BYTES) {
-        throw new RangeError(
-          `gpu arena source out of bounds: [${sourceOffset}, ${sourceOffset + byteLength}) > ${GPU_COMMAND_DATA_BYTES}`
-        )
+      if (off + len > GPU_COMMAND_DATA_BYTES) {
+        throw new RangeError("arena source out of bounds")
       }
-      return new Uint8Array(options.gpuCommands, GPU_COMMAND_DATA_OFFSET + sourceOffset, byteLength)
+      return new Uint8Array(
+        opts.gpuCommands,
+        GPU_COMMAND_DATA_OFFSET + off,
+        len
+      )
     }
 
-    const ensureFrame = (): void => {
-      if (!frameEncoder) {
-        frameTexture = context.getCurrentTexture()
-        frameView = null
-        frameViews.clear()
-        frameEncoder = gpuDevice.createCommandEncoder()
+    function ensureFrame(): GPUCommandEncoder {
+      if (!enc) {
+        fTex = ctx.getCurrentTexture()
+        fView = null
+        fViews.clear()
+        enc = d.createCommandEncoder()
       }
+      return enc
     }
 
-    const getFrameView = (colorFormat: GPUTextureFormat): GPUTextureView => {
-      if (!frameTexture) {
-        throw new Error("gpu render pass: frame texture has not been acquired")
+    function frameView(cf: GPUTextureFormat): GPUTextureView {
+      const t = req(fTex, "frame texture unavailable")
+      if (cf === fmt) {
+        return (fView ??= t.createView())
       }
-      if (colorFormat === format) {
-        if (!frameView) {
-          frameView = frameTexture.createView()
-        }
-        return frameView
+      let v = fViews.get(cf)
+      if (!v) {
+        v = t.createView({ format: cf })
+        fViews.set(cf, v)
       }
-      let view = frameViews.get(colorFormat)
-      if (!view) {
-        view = frameTexture.createView({ format: colorFormat })
-        frameViews.set(colorFormat, view)
-      }
-      return view
+      return v
     }
 
-    const ensureDepthView = (): GPUTextureView => {
-      if (
-        !depthTexture ||
-        depthTexture.width !== currentWidth ||
-        depthTexture.height !== currentHeight
-      ) {
-        depthTexture?.destroy()
-        depthTexture = gpuDevice.createTexture({
-          label: "canvas-depth",
-          size: { width: currentWidth, height: currentHeight },
-          format: CANVAS_DEPTH_FORMAT,
-          sampleCount: 1,
+    function mipView(r: TexRec, lvl: number): GPUTextureView {
+      return r.texture.createView({ baseMipLevel: lvl, mipLevelCount: 1 })
+    }
+
+    function canvasDepth(): DepthAtt {
+      if (!dTex || dTex.width !== curW || dTex.height !== curH) {
+        dTex?.destroy()
+        dTex = d.createTexture({
+          size: { width: curW, height: curH },
+          format: CANVAS_DEPTH,
           usage: GPUTextureUsage.RENDER_ATTACHMENT,
         })
-        depthView = depthTexture.createView()
-        depthNeedsClear = true
+        dView = dTex.createView()
+        dPending.set("canvas", { d: true, s: true })
       }
-      if (!depthView) {
-        depthView = depthTexture.createView()
-      }
-      return depthView
-    }
-
-    const endActivePass = (): void => {
-      if (activePass) {
-        activePass.end()
-        activePass = null
-        activePassHasDepth = false
-        activePassColorFormat = null
+      return {
+        view: (dView ??= dTex.createView()),
+        format: CANVAS_DEPTH,
+        key: "canvas",
       }
     }
 
-    const beginPass = (options: {
-      readonly colorFormat: GPUTextureFormat
-      readonly needsDepth: boolean
-      readonly colorLoadOp: "clear" | "load"
-      readonly clearValue?: {
-        readonly r: number
-        readonly g: number
-        readonly b: number
-        readonly a: number
+    function depthTarget(h: number, lvl: number, lbl: string): DepthAtt {
+      const r = texs.get(h)
+      if (!r?.layout.depth) {
+        throw new Error(`${lbl}: invalid depth target ${h}`)
       }
-    }): GPURenderPassEncoder => {
-      ensureFrame()
-      if (!frameEncoder) {
-        throw new Error("gpu render pass: command encoder is unavailable")
+      const key = `d:${h}:${lvl}`
+      if (!dPending.has(key)) {
+        dPending.set(key, { d: true, s: true })
       }
-      const colorAttachment: GPURenderPassColorAttachment = {
-        view: getFrameView(options.colorFormat),
-        loadOp: options.colorLoadOp,
-        storeOp: "store",
-        ...(options.clearValue ? { clearValue: options.clearValue } : null),
+      return { view: mipView(r, lvl), format: r.layout.format, key }
+    }
+
+    function endPass(): void {
+      if (pass) {
+        pass.end()
+        pass = null
+        passDepth = false
+        passFmt = null
+        passKey = null
       }
-      let depthStencilAttachment: GPURenderPassDepthStencilAttachment | undefined
-      if (options.needsDepth) {
-        const view = ensureDepthView()
-        const depthLoadOp = depthNeedsClear ? "clear" : "load"
-        depthStencilAttachment = {
-          view,
-          depthClearValue: 1,
-          depthLoadOp,
-          depthStoreOp: "store",
-        }
-        if (depthLoadOp === "clear") {
-          depthNeedsClear = false
-        }
+    }
+
+    function depthAtt(
+      da: DepthAtt,
+      clrD: boolean,
+      clrS: boolean,
+      dv = 1,
+      sv = 0
+    ): GPURenderPassDepthStencilAttachment {
+      const p = dPending.get(da.key)
+      const dOp = clrD || p?.d ? "clear" : "load"
+      const sOp = clrS || p?.s ? "clear" : "load"
+      if (p) {
+        p.d = false
+        p.s = false
       }
-      const pass = frameEncoder.beginRenderPass({
-        colorAttachments: [colorAttachment],
+      return {
+        view: da.view,
+        depthClearValue: dv,
+        depthLoadOp: dOp,
+        depthStoreOp: "store",
+        ...(da.format.includes("stencil")
+          ? {
+              stencilClearValue: sv,
+              stencilLoadOp: sOp,
+              stencilStoreOp: "store",
+            }
+          : null),
+      }
+    }
+
+    function beginPass(
+      key: string,
+      colorAttachments: Array<GPURenderPassColorAttachment>,
+      depthStencilAttachment: GPURenderPassDepthStencilAttachment | undefined,
+      hasD: boolean,
+      cf: GPUTextureFormat | null
+    ): GPURenderPassEncoder {
+      pass = ensureFrame().beginRenderPass({
+        colorAttachments,
         depthStencilAttachment,
       })
-      activePass = pass
-      activePassHasDepth = options.needsDepth
-      activePassColorFormat = options.colorFormat
+      passDepth = hasD
+      passFmt = cf
+      passKey = key
       return pass
     }
 
-    const openPassForPipeline = (
-      needsDepth: boolean,
-      colorFormat: GPUTextureFormat
-    ): GPURenderPassEncoder => {
-      ensureFrame()
-      if (activePass) {
-        if ((activePassHasDepth || !needsDepth) && activePassColorFormat === colorFormat) {
-          return activePass
+    function finishFrame(): void {
+      endPass()
+      if (enc) {
+        d.queue.submit([enc.finish()])
+        enc = null
+        fTex = null
+        fView = null
+        fViews.clear()
+      }
+    }
+
+    function openPass(
+      desc: Pick<GpuDrawPrimitivesDesc, "renderTargets" | "depthStencilTarget">,
+      pr: PipeRec
+    ): { pass: GPURenderPassEncoder; w: number; h: number } {
+      const refs = desc.renderTargets ?? []
+      const isCanvas = refs.length === 0
+      const cf = pr.colorFmt ?? fmt
+      let [w, h] = [curW, curH]
+      let key = `canvas:${cf}`
+      const views: Array<GPUTextureView> = []
+      if (isCanvas) {
+        ensureFrame()
+        views.push(frameView(cf))
+      } else {
+        const parts: Array<string> = []
+        for (const ref of refs) {
+          const r = texs.get(ref.handle)
+          const lvl = ref.level ?? 0
+          if (!r || r.layout.depth || lvl >= r.mips) {
+            throw new Error(`drawPrimitives: invalid RT ${ref.handle}`)
+          }
+          if (r.layout.format !== cf) {
+            throw new Error(
+              `drawPrimitives: RT format ${r.layout.format} != ${cf}`
+            )
+          }
+          views.push(mipView(r, lvl))
+          parts.push(`${ref.handle}:${lvl}`)
+          w = Math.max(1, r.w >> lvl)
+          h = Math.max(1, r.h >> lvl)
         }
-        endActivePass()
+        key = `rt:${parts.join(",")}:${cf}`
       }
-      // A draw without a preceding CLEAR preserves the current canvas
-      // contents; explicit CLEAR commands open a clear pass immediately.
-      return beginPass({
-        colorFormat,
-        needsDepth,
-        colorLoadOp: "load",
-      })
+      let da: DepthAtt | null = null
+      if (pr.hasDepth) {
+        const dr = desc.depthStencilTarget
+        if (dr && dr.handle !== 0) {
+          da = depthTarget(dr.handle, dr.level ?? 0, "drawPrimitives")
+          if (pr.depthFmt && pr.depthFmt !== da.format) {
+            throw new Error(
+              `drawPrimitives: depth ${da.format} != ${pr.depthFmt}`
+            )
+          }
+          key += `:${da.key}`
+        } else if (isCanvas) {
+          da = canvasDepth()
+          key += ":canvas-depth"
+        } else {
+          const df = pr.depthFmt ?? CANVAS_DEPTH
+          const dk = `i:${key}:${df}`
+          let e = impDepths.get(dk)
+          if (!e) {
+            const t = d.createTexture({
+              size: { width: w, height: h },
+              format: df,
+              usage: GPUTextureUsage.RENDER_ATTACHMENT,
+            })
+            e = { t, v: t.createView(), f: df }
+            impDepths.set(dk, e)
+            dPending.set(dk, { d: true, s: true })
+          }
+          da = { view: e.v, format: e.f, key: dk }
+          key += `:${dk}`
+        }
+      }
+      ensureFrame()
+      if (
+        pass &&
+        passKey === key &&
+        passFmt === cf &&
+        (passDepth || !pr.hasDepth)
+      ) {
+        return { pass, w, h }
+      }
+      endPass()
+      const p = beginPass(
+        key,
+        views.map((view) => ({ view, loadOp: "load", storeOp: "store" })),
+        da ? depthAtt(da, false, false) : undefined,
+        pr.hasDepth,
+        cf
+      )
+      return { pass: p, w, h }
     }
 
-    const finishFrame = (): void => {
-      endActivePass()
-      if (frameEncoder) {
-        gpuDevice.queue.submit([frameEncoder.finish()])
-        frameEncoder = null
-        frameTexture = null
-        frameView = null
-        frameViews.clear()
-      }
+    function runAsync(slot: number, task: Promise<number>): void {
+      pending += 1
+      task
+        .then((n) => doneTbl.complete(slot, 0, n))
+        .catch((error: unknown) => {
+          doneTbl.fail(slot, 1)
+          onErr(error)
+        })
+        .finally(() => {
+          pending -= 1
+        })
     }
 
-    const process = (descriptor: GpuCommandDescriptor): void => {
-      switch (descriptor.opcode) {
+    function process(c: GpuCommandDescriptor): void {
+      switch (c.opcode) {
         case GPU_OP_RESIZE: {
           finishFrame()
-          const nextWidth = Math.max(1, descriptor.a | 0)
-          const nextHeight = Math.max(1, descriptor.b | 0)
-          if (nextWidth === currentWidth && nextHeight === currentHeight) {
-            break
+          const [nw, nh] = [Math.max(1, c.a | 0), Math.max(1, c.b | 0)]
+          if (nw !== curW || nh !== curH) {
+            ;[curW, curH] = [nw, nh]
+            dTex?.destroy()
+            dTex = null
+            dView = null
+            dPending.delete("canvas")
+            opts.canvas.width = nw
+            opts.canvas.height = nh
+            cfgCanvas()
           }
-          currentWidth = nextWidth
-          currentHeight = nextHeight
-          depthTexture?.destroy()
-          depthTexture = null
-          depthView = null
-          depthNeedsClear = true
-          options.canvas.width = nextWidth
-          options.canvas.height = nextHeight
-          configureCanvas()
           break
         }
         case GPU_OP_CLEAR: {
-          const [r, g, b, a] = unpackRgba(descriptor.a)
+          const [r, g, b, a] = unpackRgba(c.a)
+          const fl = c.b >>> 0
+          const clrC = fl === 0 || (fl & GPU_CLEAR_COLOR) !== 0
+          const clrD = (fl & GPU_CLEAR_DEPTH) !== 0
+          const clrS = (fl & GPU_CLEAR_STENCIL) !== 0
+          if (!clrC && !clrD && !clrS) {
+            break
+          }
+          const cols: Array<GPURenderPassColorAttachment> = []
+          let key = "clear"
+          let cf: GPUTextureFormat | null = null
           ensureFrame()
-          endActivePass()
-          depthNeedsClear = true
-          // Clear color immediately so a CLEAR with no following draw still
-          // commits/presents on PRESENT. If a depth attachment already exists,
-          // clear it here too; otherwise the next depth-using pass clears it.
-          beginPass({
-            colorFormat: format,
-            needsDepth: depthTexture !== null,
-            colorLoadOp: "clear",
-            clearValue: { r: r / 255, g: g / 255, b: b / 255, a: a / 255 },
-          })
+          if (clrC) {
+            const ch = c.c >>> 0
+            let view: GPUTextureView
+            if (ch !== 0) {
+              const rec = texs.get(ch)
+              if (!rec || rec.layout.depth || (c.d | 0) >= rec.mips) {
+                throw new Error(`clear: invalid color target ${ch}`)
+              }
+              view = mipView(rec, c.d | 0)
+              cf = rec.layout.format
+              key = `rt:${ch}:${c.d | 0}:${cf}`
+            } else {
+              view = frameView(fmt)
+              cf = fmt
+              key = `canvas:${fmt}`
+            }
+            cols.push({
+              view,
+              loadOp: "clear",
+              storeOp: "store",
+              clearValue: { r: r / 255, g: g / 255, b: b / 255, a: a / 255 },
+            })
+          }
+          let da: GPURenderPassDepthStencilAttachment | undefined
+          if (clrD || clrS || (fl === 0 && dTex !== null)) {
+            const dt =
+              c.e >>> 0 !== 0
+                ? depthTarget(c.e >>> 0, c.f | 0, "clear")
+                : canvasDepth()
+            da = depthAtt(
+              dt,
+              clrD || fl === 0,
+              clrS,
+              fl === 0 ? 1 : depthF32(c.g >>> 0),
+              c.h & 0xff
+            )
+            key += `:${dt.key}`
+          }
+          endPass()
+          beginPass(
+            key,
+            cols,
+            da,
+            da !== undefined,
+            cols.length > 0 ? cf : null
+          )
           break
         }
         case GPU_OP_DRAW: {
-          const pass = openPassForPipeline(false, format)
-          pass.setPipeline(pipeline)
-          const vertexBuffer = buffers.get(descriptor.handle) ?? builtInVertexBuffer
-          pass.setVertexBuffer(0, vertexBuffer)
-          pass.draw(descriptor.a > 0 ? descriptor.a : 3)
-          break
-        }
-        case GPU_OP_PRESENT: {
-          finishFrame()
-          perf.frame(
-            performance.now(),
-            () => currentWidth,
-            () => currentHeight
+          const { pass: p } = openPass(
+            {},
+            {
+              pipeline: demoPipe,
+              hasDepth: false,
+              colorFmt: fmt,
+              depthFmt: null,
+            }
           )
-          recordGpuPresentedFrame(options.gpuCommands, descriptor.a)
+          p.setPipeline(demoPipe)
+          p.setVertexBuffer(0, bufs.get(c.handle) ?? demoVb)
+          p.draw(c.a > 0 ? c.a : 3)
           break
         }
-        case GPU_OP_CREATE_BUFFER: {
-          const existing = buffers.get(descriptor.handle)
-          existing?.destroy()
-          const usage =
-            descriptor.b !== 0 ? descriptor.b : GPUBufferUsage.COPY_DST | GPUBufferUsage.VERTEX
-          const buffer = gpuDevice.createBuffer({
-            size: Math.max(4, descriptor.a),
-            usage,
-          })
-          buffers.set(descriptor.handle, buffer)
+        case GPU_OP_PRESENT:
+          finishFrame()
+          perfFrame(performance.now(), curW, curH)
+          recordGpuPresentedFrame(opts.gpuCommands, c.a)
           break
-        }
+        case GPU_OP_CREATE_BUFFER:
+          bufs.get(c.handle)?.destroy()
+          bufs.set(
+            c.handle,
+            d.createBuffer({
+              size: Math.max(4, c.a),
+              usage: c.b || GPUBufferUsage.COPY_DST | GPUBufferUsage.VERTEX,
+            })
+          )
+          break
         case GPU_OP_WRITE_BUFFER: {
-          const buffer = buffers.get(descriptor.handle)
-          if (!buffer) {
-            throw new Error(`gpu writeBuffer: unknown buffer handle ${descriptor.handle}`)
+          const buf = req(
+            bufs.get(c.handle),
+            `writeBuffer: unknown ${c.handle}`
+          )
+          const src = srcBytes(c.d, c.b, c.c)
+          if (c.a + src.byteLength > buf.size) {
+            throw new RangeError("writeBuffer out of bounds")
           }
-          const source = resolveSourceView(descriptor.d, descriptor.b, descriptor.c)
-          if (descriptor.a + source.byteLength > buffer.size) {
-            throw new RangeError(
-              `gpu writeBuffer out of bounds: [${descriptor.a}, ${descriptor.a + source.byteLength}) > ${buffer.size}`
-            )
-          }
-          const upload = prepareUploadView(source, sharedBufferSourceSupported)
-          if (upload.bytes.byteLength > 0) {
-            gpuDevice.queue.writeBuffer(buffer, descriptor.a, upload.bytes)
+          const u = prepareUploadView(src, sabOk)
+          if (u.bytes.byteLength > 0) {
+            d.queue.writeBuffer(buf, c.a, u.bytes)
           }
           break
         }
         case GPU_OP_CREATE_TEXTURE: {
-          const existing = textures.get(descriptor.handle)
-          existing?.texture.destroy()
-          const knownLayout = gpuTextureFormatLayout(descriptor.c)
-          if (!knownLayout) {
-            onError(
-              new Error(
-                `createTexture: unknown texture format code ${descriptor.c}; falling back to ${UNKNOWN_TEXTURE_FORMAT_FALLBACK}`
-              )
-            )
+          texs.get(c.handle)?.texture.destroy()
+          const known = gpuTextureFormatLayout(c.c)
+          if (!known) {
+            onErr(new Error(`createTexture: unknown format ${c.c}`))
           }
-          const layout = knownLayout ?? UNKNOWN_TEXTURE_FORMAT_LAYOUT
-          if (layout.requiresBcFeature && !gpuDevice.features.has("texture-compression-bc")) {
-            throw new Error(
-              `createTexture: format ${layout.format} requires the texture-compression-bc feature`
-            )
+          const layout = known ?? UNKNOWN_LAYOUT
+          if (
+            layout.requiresBcFeature &&
+            !d.features.has("texture-compression-bc")
+          ) {
+            throw new Error(`createTexture: ${layout.format} requires bc`)
           }
-          const width = Math.max(1, descriptor.a | 0)
-          const height = Math.max(1, descriptor.b | 0)
-          const mipLevelCount = Math.max(1, descriptor.d | 0 || 1)
-          const depth = layout.depth
-          const texture = gpuDevice.createTexture({
-            size: { width, height },
-            format: layout.format,
-            mipLevelCount,
-            // Depth formats need COPY_DST/COPY_SRC for upload/readback paths.
-            usage: depth
-              ? GPUTextureUsage.RENDER_ATTACHMENT |
+          const [w, h, mips] = [
+            Math.max(1, c.a | 0),
+            Math.max(1, c.b | 0),
+            Math.max(1, c.d | 0 || 1),
+          ]
+          texs.set(c.handle, {
+            texture: d.createTexture({
+              size: { width: w, height: h },
+              format: layout.format,
+              mipLevelCount: mips,
+              usage:
+                GPUTextureUsage.RENDER_ATTACHMENT |
                 GPUTextureUsage.TEXTURE_BINDING |
                 GPUTextureUsage.COPY_DST |
-                GPUTextureUsage.COPY_SRC
-              : GPUTextureUsage.COPY_DST |
-                GPUTextureUsage.COPY_SRC |
-                GPUTextureUsage.TEXTURE_BINDING |
-                GPUTextureUsage.RENDER_ATTACHMENT,
-          })
-          textures.set(descriptor.handle, {
-            texture,
+                GPUTextureUsage.COPY_SRC,
+            }),
             layout,
-            width,
-            height,
-            mipLevelCount,
+            w,
+            h,
+            mips,
           })
           break
         }
         case GPU_OP_WRITE_TEXTURE: {
-          const record = textures.get(descriptor.handle)
-          if (!record) {
-            throw new Error(`gpu writeTexture: unknown texture handle ${descriptor.handle}`)
-          }
-          // h is currently unused by recordWriteTexture (always 0); treat a
-          // non-zero value as the mip level for future-compatible uploads.
-          const mipLevel = descriptor.h >>> 0
-          if (mipLevel >= record.mipLevelCount) {
-            throw new RangeError(
-              `gpu writeTexture: mip level ${mipLevel} out of range [0, ${record.mipLevelCount})`
-            )
-          }
-          const x = descriptor.c | 0
-          const y = descriptor.d | 0
-          const width = descriptor.e | 0
-          const height = descriptor.f | 0
-          if (x < 0 || y < 0 || width <= 0 || height <= 0) {
-            throw new RangeError(
-              `gpu writeTexture: invalid region x=${x} y=${y} w=${width} h=${height}`
-            )
-          }
-          const mipWidth = Math.max(1, record.width >> mipLevel)
-          const mipHeight = Math.max(1, record.height >> mipLevel)
-          if (x + width > mipWidth || y + height > mipHeight) {
-            throw new RangeError(
-              `gpu writeTexture: region [${x},${y} ${width}x${height}] exceeds mip ${mipLevel} size ${mipWidth}x${mipHeight}`
-            )
-          }
-          if (record.layout.blockWidth > 1 || record.layout.blockHeight > 1) {
-            if (x % record.layout.blockWidth !== 0 || y % record.layout.blockHeight !== 0) {
-              throw new RangeError(
-                `gpu writeTexture: origin [${x},${y}] must align to ${record.layout.blockWidth}x${record.layout.blockHeight} blocks for ${record.layout.format}`
-              )
-            }
-          }
-          const layout = computeGpuTextureWriteLayout(record.layout, width, height)
-          const source = resolveSourceView(descriptor.g, descriptor.a, descriptor.b)
-          if (source.byteLength < layout.tightByteLength) {
-            throw new RangeError(
-              `gpu writeTexture: source too small: ${source.byteLength} < ${layout.tightByteLength}`
-            )
-          }
-          let payload: Uint8Array = source
-          if (layout.requiresStaging) {
-            const aligned = new Uint8Array(layout.bytesPerRow * layout.rowsPerImage)
-            for (let row = 0; row < layout.rowsPerImage; row += 1) {
-              aligned.set(
-                source.subarray(row * layout.tightBytesPerRow, (row + 1) * layout.tightBytesPerRow),
-                row * layout.bytesPerRow
-              )
-            }
-            payload = aligned
-          }
-          const upload = prepareUploadView(
-            payload,
-            payload === source ? sharedBufferSourceSupported : true
+          const rec = req(
+            texs.get(c.handle),
+            `writeTexture: unknown ${c.handle}`
           )
-          const copyTexture = {
-            texture: record.texture,
-            mipLevel,
-            origin: { x, y, z: 0 },
-            ...(record.layout.copyAspect ? { aspect: record.layout.copyAspect } : null),
+          const mip = c.h >>> 0
+          const [x, y, w, h] = [c.c | 0, c.d | 0, c.e | 0, c.f | 0]
+          if (
+            mip >= rec.mips ||
+            x < 0 ||
+            y < 0 ||
+            w <= 0 ||
+            h <= 0 ||
+            x + w > Math.max(1, rec.w >> mip) ||
+            y + h > Math.max(1, rec.h >> mip) ||
+            x % rec.layout.blockWidth !== 0 ||
+            y % rec.layout.blockHeight !== 0
+          ) {
+            throw new RangeError("writeTexture: invalid region/mip")
           }
-          gpuDevice.queue.writeTexture(
-            copyTexture,
-            upload.bytes,
+          const wl = computeGpuTextureWriteLayout(rec.layout, w, h)
+          const src = srcBytes(c.g, c.a, c.b)
+          if (src.byteLength < wl.tightByteLength) {
+            throw new RangeError("writeTexture: source too small")
+          }
+          let data = src
+          if (wl.requiresStaging) {
+            data = new Uint8Array(wl.bytesPerRow * wl.rowsPerImage)
+            for (let r = 0; r < wl.rowsPerImage; r += 1) {
+              data.set(
+                src.subarray(
+                  r * wl.tightBytesPerRow,
+                  (r + 1) * wl.tightBytesPerRow
+                ),
+                r * wl.bytesPerRow
+              )
+            }
+          }
+          const u = prepareUploadView(data, data === src ? sabOk : true)
+          d.queue.writeTexture(
+            {
+              texture: rec.texture,
+              mipLevel: mip,
+              origin: { x, y, z: 0 },
+              ...(rec.layout.copyAspect
+                ? { aspect: rec.layout.copyAspect }
+                : null),
+            },
+            u.bytes,
             {
               offset: 0,
-              bytesPerRow: layout.bytesPerRow,
-              rowsPerImage: layout.rowsPerImage,
+              bytesPerRow: wl.bytesPerRow,
+              rowsPerImage: wl.rowsPerImage,
             },
-            { width, height, depthOrArrayLayers: 1 }
+            { width: w, height: h, depthOrArrayLayers: 1 }
           )
           break
         }
         case GPU_OP_COPY_BUFFER: {
-          const source = buffers.get(descriptor.handle)
-          const destination = buffers.get(descriptor.b)
-          if (!source || !destination) {
-            throw new Error(`gpu copyBuffer: unknown handle ${descriptor.handle}->${descriptor.b}`)
+          const s = req(bufs.get(c.handle), `copyBuffer: unknown ${c.handle}`)
+          const dst = req(bufs.get(c.b), `copyBuffer: unknown ${c.b}`)
+          if (c.a + c.d > s.size || c.c + c.d > dst.size) {
+            throw new RangeError("copyBuffer out of bounds")
           }
-          if (
-            descriptor.a + descriptor.d > source.size ||
-            descriptor.c + descriptor.d > destination.size
-          ) {
-            throw new RangeError("gpu copyBuffer range exceeds buffer size")
-          }
-          const encoder = gpuDevice.createCommandEncoder()
-          encoder.copyBufferToBuffer(source, descriptor.a, destination, descriptor.c, descriptor.d)
-          gpuDevice.queue.submit([encoder.finish()])
+          const ce = d.createCommandEncoder()
+          ce.copyBufferToBuffer(s, c.a, dst, c.c, c.d)
+          d.queue.submit([ce.finish()])
           break
         }
-        case GPU_OP_CREATE_SHADER_MODULE: {
-          const source = new TextDecoder().decode(
-            resolveSourceView(descriptor.c, descriptor.a, descriptor.b).slice()
-          )
-          shaderModules.set(
-            descriptor.handle,
-            gpuDevice.createShaderModule({ label: `shader-${descriptor.handle}`, code: source })
+        case GPU_OP_CREATE_SHADER_MODULE:
+          mods.set(
+            c.handle,
+            d.createShaderModule({
+              label: `shader-${c.handle}`,
+              code: DEC.decode(srcBytes(c.c, c.a, c.b).slice()),
+            })
           )
           break
-        }
         case GPU_OP_CREATE_RENDER_PIPELINE: {
           const desc = decodeGpuDescriptor<GpuRenderPipelineDesc>(
-            resolveSourceView(descriptor.c, descriptor.a, descriptor.b)
+            srcBytes(c.c, c.a, c.b)
           )
-          if (
-            !desc.vertex ||
-            typeof desc.vertex.entryPoint !== "string" ||
-            desc.vertex.entryPoint.length === 0
-          ) {
-            throw new Error("createRenderPipeline: vertex.entryPoint must be a non-empty string")
-          }
-          const vertexModule = shaderModules.get(desc.vertex.module)
-          if (!vertexModule) {
-            throw new Error(`createRenderPipeline: unknown vertex module ${desc.vertex.module}`)
-          }
-          let fragmentModule: GPUShaderModule | undefined
-          if (desc.fragment) {
-            if (
-              typeof desc.fragment.entryPoint !== "string" ||
-              desc.fragment.entryPoint.length === 0
-            ) {
-              throw new Error(
-                "createRenderPipeline: fragment.entryPoint must be a non-empty string"
-              )
-            }
-            fragmentModule = shaderModules.get(desc.fragment.module)
-            if (!fragmentModule) {
-              throw new Error(
-                `createRenderPipeline: unknown fragment module ${desc.fragment.module}`
-              )
-            }
-          }
-          const rawColorTargets = Array.isArray(desc.colorTargets) ? desc.colorTargets : []
-          if (desc.fragment && rawColorTargets.length === 0) {
-            throw new Error(
-              "createRenderPipeline: fragment stage requires at least one color target"
-            )
-          }
-          const colorTargets = rawColorTargets.map((target: GpuColorTargetDesc, index: number) => {
-            if (!target || typeof target.format !== "string" || target.format.length === 0) {
-              throw new Error(
-                `createRenderPipeline: colorTargets[${index}].format must be non-empty`
-              )
-            }
-            let targetFormat: GPUTextureFormat
-            if (target.format === GPU_CANVAS_FORMAT_TOKEN) {
-              targetFormat = format
-            } else if (target.format === GPU_CANVAS_SRGB_FORMAT_TOKEN) {
-              if (!canvasSrgbFormat) {
-                throw new Error(
-                  `createRenderPipeline: canvas-srgb is unsupported for preferred format ${format}`
-                )
-              }
-              targetFormat = canvasSrgbFormat
-            } else {
-              targetFormat = target.format
-            }
-            return {
-              format: targetFormat,
-              blend: target.blend
-                ? {
-                    color: { ...target.blend.color },
-                    alpha: { ...target.blend.alpha },
-                  }
-                : undefined,
-              writeMask: target.writeMask,
-            }
-          })
-          if (!Array.isArray(desc.vertexBuffers)) {
-            throw new Error("createRenderPipeline: vertexBuffers must be an array")
-          }
-          const vertexBuffers = desc.vertexBuffers.map(
-            (buffer: GpuVertexBufferLayoutDesc, bufferIndex: number) => {
-              if (!isPositiveInteger(buffer.arrayStride)) {
-                throw new Error(
-                  `createRenderPipeline: vertexBuffers[${bufferIndex}].arrayStride must be positive`
-                )
-              }
+          const vm = req(mods.get(desc.vertex.module), "pipeline: bad vertex")
+          const fm = desc.fragment
+            ? req(mods.get(desc.fragment.module), "pipeline: bad fragment")
+            : undefined
+          const targets = (desc.colorTargets ?? []).map((t) => ({
+            ...t,
+            format:
+              t.format === GPU_CANVAS_FORMAT_TOKEN
+                ? fmt
+                : t.format === GPU_CANVAS_SRGB_FORMAT_TOKEN
+                  ? req(srgbFmt, "canvas-srgb unsupported")
+                  : t.format,
+          }))
+          for (const vb of desc.vertexBuffers) {
+            for (const a of vb.attributes) {
               if (
-                buffer.stepMode !== undefined &&
-                buffer.stepMode !== "vertex" &&
-                buffer.stepMode !== "instance"
+                a.format.startsWith("float16") &&
+                !d.features.has("shader-f16")
               ) {
-                throw new Error(
-                  `createRenderPipeline: vertexBuffers[${bufferIndex}].stepMode is invalid`
-                )
-              }
-              if (!Array.isArray(buffer.attributes)) {
-                throw new Error(
-                  `createRenderPipeline: vertexBuffers[${bufferIndex}].attributes must be an array`
-                )
-              }
-              const attributes = buffer.attributes.map(
-                (attribute: GpuVertexAttributeDesc, attributeIndex: number) => {
-                  if (!isNonNegativeInteger(attribute.shaderLocation)) {
-                    throw new Error(
-                      `createRenderPipeline: vertexBuffers[${bufferIndex}].attributes[${attributeIndex}].shaderLocation must be a non-negative integer`
-                    )
-                  }
-                  if (!isNonNegativeInteger(attribute.offset)) {
-                    throw new Error(
-                      `createRenderPipeline: vertexBuffers[${bufferIndex}].attributes[${attributeIndex}].offset must be a non-negative integer`
-                    )
-                  }
-                  if (typeof attribute.format !== "string" || attribute.format.length === 0) {
-                    throw new Error(
-                      `createRenderPipeline: vertexBuffers[${bufferIndex}].attributes[${attributeIndex}].format is invalid`
-                    )
-                  }
-                  if (
-                    attribute.format.startsWith("float16") &&
-                    !gpuDevice.features.has("shader-f16")
-                  ) {
-                    throw new Error(
-                      `createRenderPipeline: vertex format ${attribute.format} requires the shader-f16 feature`
-                    )
-                  }
-                  return {
-                    shaderLocation: attribute.shaderLocation,
-                    offset: attribute.offset,
-                    format: attribute.format,
-                  }
-                }
-              )
-              return {
-                arrayStride: buffer.arrayStride,
-                stepMode: buffer.stepMode ?? "vertex",
-                attributes,
+                throw new Error(`pipeline: ${a.format} needs shader-f16`)
               }
             }
-          )
-          const topologyValues = new Set([
-            "point-list",
-            "line-list",
-            "line-strip",
-            "triangle-list",
-            "triangle-strip",
-          ])
-          const topology = desc.primitive?.topology ?? "triangle-list"
-          if (!topologyValues.has(topology)) {
-            throw new Error(`createRenderPipeline: invalid topology ${String(topology)}`)
           }
-          const stripIndexFormat = desc.primitive?.stripIndexFormat
-          if (
-            stripIndexFormat !== undefined &&
-            stripIndexFormat !== "uint16" &&
-            stripIndexFormat !== "uint32"
-          ) {
-            throw new Error(
-              `createRenderPipeline: invalid stripIndexFormat ${String(stripIndexFormat)}`
-            )
-          }
-          const cullMode = desc.primitive?.cullMode ?? "none"
-          if (cullMode !== "none" && cullMode !== "front" && cullMode !== "back") {
-            throw new Error(`createRenderPipeline: invalid cullMode ${String(cullMode)}`)
-          }
-          const frontFace = desc.primitive?.frontFace ?? "ccw"
-          if (frontFace !== "ccw" && frontFace !== "cw") {
-            throw new Error(`createRenderPipeline: invalid frontFace ${String(frontFace)}`)
-          }
+          const ds = desc.depthStencil
           let depthStencil: GPURenderPipelineDescriptor["depthStencil"]
-          if (desc.depthStencil) {
-            if (desc.depthStencil.format !== CANVAS_DEPTH_FORMAT) {
-              throw new Error(
-                `createRenderPipeline: unsupported depthStencil format ${String(desc.depthStencil.format)}; only ${CANVAS_DEPTH_FORMAT} is supported (offscreen depth targets unsupported)`
-              )
-            }
-            const depthCompare = desc.depthStencil.depthCompare ?? "less"
-            const validDepthCompare = new Set([
-              "never",
-              "less",
-              "equal",
-              "less-equal",
-              "greater",
-              "not-equal",
-              "greater-equal",
-              "always",
-            ])
-            if (!validDepthCompare.has(depthCompare)) {
-              throw new Error(`createRenderPipeline: invalid depthCompare ${String(depthCompare)}`)
-            }
-            if (
-              desc.depthStencil.depthWriteEnabled !== undefined &&
-              typeof desc.depthStencil.depthWriteEnabled !== "boolean"
-            ) {
-              throw new Error("createRenderPipeline: depthWriteEnabled must be a boolean")
+          if (ds) {
+            if (!DEPTH_FMTS.has(ds.format)) {
+              throw new Error(`unsupported depth format ${ds.format}`)
             }
             depthStencil = {
-              format: CANVAS_DEPTH_FORMAT,
-              depthWriteEnabled: desc.depthStencil.depthWriteEnabled ?? true,
-              depthCompare,
+              ...ds,
+              depthWriteEnabled: ds.depthWriteEnabled ?? true,
+              depthCompare: ds.depthCompare ?? "less",
+              ...(ds.stencilFront
+                ? { stencilFront: stencilFace(ds.stencilFront) }
+                : null),
+              ...(ds.stencilBack
+                ? { stencilBack: stencilFace(ds.stencilBack) }
+                : null),
             }
           }
-          const multisampleCount = desc.multisample?.count ?? 1
-          if (!isPositiveInteger(multisampleCount)) {
-            throw new Error(
-              `createRenderPipeline: invalid multisample count ${String(multisampleCount)}`
-            )
-          }
-          const pipelineDescriptor: GPURenderPipelineDescriptor = {
-            label: desc.label ?? `pipeline-${descriptor.handle}`,
+          const created = d.createRenderPipeline({
+            label: desc.label ?? `pipeline-${c.handle}`,
             layout: "auto",
             vertex: {
-              module: vertexModule,
+              module: vm,
               entryPoint: desc.vertex.entryPoint,
-              buffers: vertexBuffers,
+              buffers: desc.vertexBuffers.map((vb) => ({
+                ...vb,
+                attributes: [...vb.attributes],
+              })),
             },
             fragment:
-              desc.fragment && fragmentModule
-                ? {
-                    module: fragmentModule,
-                    entryPoint: desc.fragment.entryPoint,
-                    targets: colorTargets,
-                  }
+              desc.fragment && fm
+                ? { module: fm, entryPoint: desc.fragment.entryPoint, targets }
                 : undefined,
             primitive: {
-              topology,
-              stripIndexFormat,
-              cullMode,
-              frontFace,
+              topology: desc.primitive?.topology ?? "triangle-list",
+              stripIndexFormat: desc.primitive?.stripIndexFormat,
+              cullMode: desc.primitive?.cullMode ?? "none",
+              frontFace: desc.primitive?.frontFace ?? "ccw",
             },
             depthStencil,
-            multisample: { count: multisampleCount },
-          }
-          const created = gpuDevice.createRenderPipeline(pipelineDescriptor)
-          pipelines.set(descriptor.handle, {
+            multisample: { count: desc.multisample?.count ?? 1 },
+          })
+          pipes.set(c.handle, {
             pipeline: created,
             hasDepth: depthStencil !== undefined,
-            colorFormat: colorTargets[0]?.format ?? null,
+            colorFmt: targets[0]?.format ?? null,
+            depthFmt: ds?.format ?? null,
           })
           break
         }
-        case GPU_OP_CREATE_SAMPLER: {
-          const desc = decodeGpuDescriptor<GpuSamplerDesc>(
-            resolveSourceView(descriptor.c, descriptor.a, descriptor.b)
+        case GPU_OP_CREATE_SAMPLER:
+          samps.set(
+            c.handle,
+            d.createSampler(
+              decodeGpuDescriptor<GpuSamplerDesc>(srcBytes(c.c, c.a, c.b))
+            )
           )
-          validateSamplerDescriptor(desc)
-          const sampler = gpuDevice.createSampler({
-            label: desc.label,
-            addressModeU: desc.addressModeU,
-            addressModeV: desc.addressModeV,
-            addressModeW: desc.addressModeW,
-            magFilter: desc.magFilter,
-            minFilter: desc.minFilter,
-            mipmapFilter: desc.mipmapFilter,
-            lodMinClamp: desc.lodMinClamp,
-            lodMaxClamp: desc.lodMaxClamp,
-            maxAnisotropy: desc.maxAnisotropy,
-          })
-          samplers.set(descriptor.handle, sampler)
           break
-        }
         case GPU_OP_CREATE_BIND_GROUP: {
           const desc = decodeGpuDescriptor<GpuBindGroupDesc>(
-            resolveSourceView(descriptor.c, descriptor.a, descriptor.b)
+            srcBytes(c.c, c.a, c.b)
           )
-          const pipelineRecord = pipelines.get(desc.pipeline)
-          if (!pipelineRecord) {
-            throw new Error(`createBindGroup: unknown pipeline ${desc.pipeline}`)
+          const pr = req(pipes.get(desc.pipeline), "bindGroup: bad pipeline")
+          if (desc.group < 0 || desc.group >= maxBG) {
+            throw new Error("bindGroup: invalid group")
           }
-          if (!isNonNegativeInteger(desc.group) || desc.group >= maxBindGroups) {
-            throw new RangeError(
-              `createBindGroup: invalid bind group index ${String(desc.group)} (max ${maxBindGroups})`
-            )
-          }
-          if (!Array.isArray(desc.entries)) {
-            throw new Error("createBindGroup: entries must be an array")
-          }
-          const seenBindings = new Set<number>()
-          const entries: Array<GPUBindGroupEntry> = desc.entries.map(
-            (entry: GpuBindGroupEntryDesc, index: number) => {
-              if (!entry || !isNonNegativeInteger(entry.binding)) {
-                throw new Error(
-                  `createBindGroup: entries[${index}].binding must be a non-negative integer`
-                )
+          const entries: Array<GPUBindGroupEntry> = desc.entries.map((e) => {
+            if (e.kind === "buffer") {
+              const b = req(bufs.get(e.handle), `unknown buffer ${e.handle}`)
+              const off = e.offset ?? 0
+              checkBuf(b, off, e.size, "createBindGroup")
+              return {
+                binding: e.binding,
+                resource: { buffer: b, offset: off, size: e.size },
               }
-              if (seenBindings.has(entry.binding)) {
-                throw new Error(`createBindGroup: duplicate binding ${entry.binding}`)
-              }
-              seenBindings.add(entry.binding)
-              if (entry.kind === "buffer") {
-                const buffer = buffers.get(entry.handle)
-                if (!buffer) {
-                  throw new Error(`createBindGroup: unknown buffer ${entry.handle}`)
-                }
-                const offset = entry.offset ?? 0
-                if (!isNonNegativeInteger(offset) || offset > buffer.size) {
-                  throw new RangeError(
-                    `createBindGroup: invalid buffer offset ${String(entry.offset)} for handle ${entry.handle}`
-                  )
-                }
-                if (
-                  entry.size !== undefined &&
-                  (!isPositiveInteger(entry.size) || offset + entry.size > buffer.size)
-                ) {
-                  throw new RangeError(
-                    `createBindGroup: invalid buffer size ${String(entry.size)} for handle ${entry.handle}`
-                  )
-                }
-                return {
-                  binding: entry.binding,
-                  resource: {
-                    buffer,
-                    offset,
-                    size: entry.size,
-                  },
-                }
-              }
-              if (entry.kind === "texture") {
-                const record = textures.get(entry.handle)
-                if (!record) {
-                  throw new Error(`createBindGroup: unknown texture ${entry.handle}`)
-                }
-                if (
-                  entry.dimension !== undefined &&
-                  entry.dimension !== "1d" &&
-                  entry.dimension !== "2d" &&
-                  entry.dimension !== "2d-array" &&
-                  entry.dimension !== "cube" &&
-                  entry.dimension !== "cube-array" &&
-                  entry.dimension !== "3d"
-                ) {
-                  throw new Error(
-                    `createBindGroup: invalid texture dimension ${String(entry.dimension)}`
-                  )
-                }
-                const baseMipLevel = entry.baseMipLevel ?? 0
-                if (!isNonNegativeInteger(baseMipLevel) || baseMipLevel >= record.mipLevelCount) {
-                  throw new RangeError(
-                    `createBindGroup: baseMipLevel ${String(entry.baseMipLevel)} out of range for texture ${entry.handle}`
-                  )
-                }
-                if (
-                  entry.mipLevelCount !== undefined &&
-                  (!isPositiveInteger(entry.mipLevelCount) ||
-                    baseMipLevel + entry.mipLevelCount > record.mipLevelCount)
-                ) {
-                  throw new RangeError(
-                    `createBindGroup: mipLevelCount ${String(entry.mipLevelCount)} out of range for texture ${entry.handle}`
-                  )
-                }
-                return {
-                  binding: entry.binding,
-                  resource: record.texture.createView({
-                    dimension: entry.dimension,
-                    format: entry.viewFormat,
-                    aspect: record.layout.viewAspect,
-                    baseMipLevel,
-                    mipLevelCount: entry.mipLevelCount,
-                  }),
-                }
-              }
-              if (entry.kind === "sampler") {
-                const sampler = samplers.get(entry.handle)
-                if (!sampler) {
-                  throw new Error(`createBindGroup: unknown sampler ${entry.handle}`)
-                }
-                return { binding: entry.binding, resource: sampler }
-              }
-              throw new Error(`createBindGroup: unknown entry kind ${String(entry.kind)}`)
             }
-          )
-          let layout: GPUBindGroupLayout
-          try {
-            layout = pipelineRecord.pipeline.getBindGroupLayout(desc.group)
-          } catch (error) {
-            throw new Error(
-              `createBindGroup: pipeline ${desc.pipeline} has no bind group layout for group ${desc.group}`,
-              { cause: error }
-            )
-          }
-          const bindGroup = gpuDevice.createBindGroup({
-            label: desc.label,
-            layout,
-            entries,
+            if (e.kind === "texture") {
+              const r = req(texs.get(e.handle), `unknown texture ${e.handle}`)
+              return {
+                binding: e.binding,
+                resource: r.texture.createView({
+                  dimension: e.dimension,
+                  format: e.viewFormat,
+                  aspect: r.layout.viewAspect,
+                  baseMipLevel: e.baseMipLevel ?? 0,
+                  mipLevelCount: e.mipLevelCount,
+                }),
+              }
+            }
+            return {
+              binding: e.binding,
+              resource: req(samps.get(e.handle), `unknown sampler ${e.handle}`),
+            }
           })
-          bindGroups.set(descriptor.handle, bindGroup)
+          bgs.set(
+            c.handle,
+            d.createBindGroup({
+              label: desc.label,
+              layout: pr.pipeline.getBindGroupLayout(desc.group),
+              entries,
+            })
+          )
           break
         }
         case GPU_OP_DRAW_PRIMITIVES: {
           const desc = decodeGpuDescriptor<GpuDrawPrimitivesDesc>(
-            resolveSourceView(descriptor.c, descriptor.a, descriptor.b)
+            srcBytes(c.c, c.a, c.b)
           )
-          const pipelineRecord = pipelines.get(desc.pipeline)
-          if (!pipelineRecord) {
-            throw new Error(`drawPrimitives: unknown pipeline ${desc.pipeline}`)
+          const pr = req(
+            pipes.get(desc.pipeline),
+            `unknown pipeline ${desc.pipeline}`
+          )
+          const { pass: p, w, h } = openPass(desc, pr)
+          p.setPipeline(pr.pipeline)
+          if (desc.stencilReference !== undefined) {
+            p.setStencilReference(desc.stencilReference & 0xff)
           }
-          if (!Array.isArray(desc.vertexBuffers)) {
-            throw new Error("drawPrimitives: vertexBuffers must be an array")
-          }
-          const vertexBindings = desc.vertexBuffers.map(
-            (binding: GpuDrawPrimitivesDesc["vertexBuffers"][number], index: number) => {
-              if (!isNonNegativeInteger(binding.slot) || binding.slot >= maxVertexBuffers) {
-                throw new RangeError(
-                  `drawPrimitives: vertexBuffers[${index}].slot ${String(binding.slot)} out of range [0, ${maxVertexBuffers})`
-                )
-              }
-              const buffer = buffers.get(binding.handle)
-              if (!buffer) {
-                throw new Error(`drawPrimitives: unknown vertex buffer ${binding.handle}`)
-              }
-              const offset = requireNonNegativeInteger(
-                binding.offset ?? 0,
-                `drawPrimitives.vertexBuffers[${index}].offset`
-              )
-              if (offset > buffer.size) {
-                throw new RangeError(
-                  `drawPrimitives: vertex buffer offset ${offset} exceeds size ${buffer.size}`
-                )
-              }
-              if (
-                binding.size !== undefined &&
-                (!isPositiveInteger(binding.size) || offset + binding.size > buffer.size)
-              ) {
-                throw new RangeError(
-                  `drawPrimitives: vertex buffer size ${String(binding.size)} out of range for handle ${binding.handle}`
-                )
-              }
-              return {
-                slot: binding.slot,
-                buffer,
-                offset,
-                size: binding.size,
-              }
+          for (const vb of desc.vertexBuffers) {
+            const b = req(bufs.get(vb.handle), `unknown vb ${vb.handle}`)
+            if (vb.slot < 0 || vb.slot >= maxVB) {
+              throw new Error(`invalid vb slot ${vb.slot}`)
             }
-          )
-          let indexBinding: {
-            readonly buffer: GPUBuffer
-            readonly format: "uint16" | "uint32"
-            readonly offset: number
-            readonly size?: number
-          } | null = null
+            const off = vb.offset ?? 0
+            checkBuf(b, off, vb.size, "drawPrimitives")
+            p.setVertexBuffer(vb.slot, b, off, vb.size)
+          }
           if (desc.indexBuffer) {
-            const buffer = buffers.get(desc.indexBuffer.handle)
-            if (!buffer) {
-              throw new Error(`drawPrimitives: unknown index buffer ${desc.indexBuffer.handle}`)
-            }
-            if (desc.indexBuffer.format !== "uint16" && desc.indexBuffer.format !== "uint32") {
-              throw new Error(
-                `drawPrimitives: invalid index format ${String(desc.indexBuffer.format)}`
-              )
-            }
-            const offset = requireNonNegativeInteger(
-              desc.indexBuffer.offset ?? 0,
-              "drawPrimitives.indexBuffer.offset"
-            )
-            if (offset > buffer.size) {
-              throw new RangeError(
-                `drawPrimitives: index buffer offset ${offset} exceeds size ${buffer.size}`
-              )
-            }
-            if (
-              desc.indexBuffer.size !== undefined &&
-              (!isPositiveInteger(desc.indexBuffer.size) ||
-                offset + desc.indexBuffer.size > buffer.size)
-            ) {
-              throw new RangeError(
-                `drawPrimitives: index buffer size ${String(desc.indexBuffer.size)} out of range for handle ${desc.indexBuffer.handle}`
-              )
-            }
-            indexBinding = {
-              buffer,
-              format: desc.indexBuffer.format,
-              offset,
-              size: desc.indexBuffer.size,
-            }
+            const ib = desc.indexBuffer
+            const b = req(bufs.get(ib.handle), "unknown index buffer")
+            const off = ib.offset ?? 0
+            checkBuf(b, off, ib.size, "drawPrimitives")
+            p.setIndexBuffer(b, ib.format, off, ib.size)
           }
-          if (!Array.isArray(desc.bindGroups)) {
-            throw new Error("drawPrimitives: bindGroups must be an array")
+          for (const bg of desc.bindGroups) {
+            const g = req(bgs.get(bg.handle), `unknown bg ${bg.handle}`)
+            if (bg.index < 0 || bg.index >= maxBG) {
+              throw new Error(`invalid bg index ${bg.index}`)
+            }
+            p.setBindGroup(bg.index, g)
           }
-          const seenGroupIndices = new Set<number>()
-          const bindings = desc.bindGroups.map(
-            (binding: GpuDrawPrimitivesDesc["bindGroups"][number], index: number) => {
-              if (!isNonNegativeInteger(binding.index) || binding.index >= maxBindGroups) {
-                throw new RangeError(
-                  `drawPrimitives: bindGroups[${index}].index ${String(binding.index)} out of range [0, ${maxBindGroups})`
-                )
-              }
-              if (seenGroupIndices.has(binding.index)) {
-                throw new Error(`drawPrimitives: duplicate bind group index ${binding.index}`)
-              }
-              seenGroupIndices.add(binding.index)
-              const group = bindGroups.get(binding.handle)
-              if (!group) {
-                throw new Error(`drawPrimitives: unknown bind group ${binding.handle}`)
-              }
-              return { index: binding.index, group }
-            }
-          )
-          const draw = desc.draw
-          if (!draw || typeof draw !== "object") {
-            throw new Error("drawPrimitives: draw descriptor is missing")
-          }
-          if (draw.kind === "indexed") {
-            requireNonNegativeInteger(draw.indexCount, "drawPrimitives.draw.indexCount")
-            if (draw.instanceCount !== undefined) {
-              requireNonNegativeInteger(draw.instanceCount, "drawPrimitives.draw.instanceCount")
-            }
-            if (draw.firstIndex !== undefined) {
-              requireNonNegativeInteger(draw.firstIndex, "drawPrimitives.draw.firstIndex")
-            }
-            if (
-              draw.baseVertex !== undefined &&
-              (!Number.isFinite(draw.baseVertex) || !Number.isInteger(draw.baseVertex))
-            ) {
-              throw new Error(
-                `drawPrimitives: baseVertex must be an integer (got ${String(draw.baseVertex)})`
-              )
-            }
-            if (draw.firstInstance !== undefined) {
-              requireNonNegativeInteger(draw.firstInstance, "drawPrimitives.draw.firstInstance")
-            }
-          } else if (draw.kind === "non-indexed") {
-            requireNonNegativeInteger(draw.vertexCount, "drawPrimitives.draw.vertexCount")
-            if (draw.instanceCount !== undefined) {
-              requireNonNegativeInteger(draw.instanceCount, "drawPrimitives.draw.instanceCount")
-            }
-            if (draw.firstVertex !== undefined) {
-              requireNonNegativeInteger(draw.firstVertex, "drawPrimitives.draw.firstVertex")
-            }
-            if (draw.firstInstance !== undefined) {
-              requireNonNegativeInteger(draw.firstInstance, "drawPrimitives.draw.firstInstance")
-            }
-          } else {
-            throw new Error("drawPrimitives: invalid draw kind")
-          }
-          if (
-            desc.viewport !== undefined &&
-            (typeof desc.viewport !== "object" || desc.viewport === null)
-          ) {
-            throw new Error("drawPrimitives: viewport must be an object")
-          }
-          if (
-            desc.scissor !== undefined &&
-            (typeof desc.scissor !== "object" || desc.scissor === null)
-          ) {
-            throw new Error("drawPrimitives: scissor must be an object")
-          }
-          const viewport = desc.viewport
-            ? clampViewportToTarget(desc.viewport, currentWidth, currentHeight)
-            : null
-          const scissor = desc.scissor
-            ? clampScissorRectToTarget(desc.scissor, currentWidth, currentHeight)
-            : null
-          const colorFormat = pipelineRecord.colorFormat ?? format
-          const pass = openPassForPipeline(pipelineRecord.hasDepth, colorFormat)
-          pass.setPipeline(pipelineRecord.pipeline)
-          for (const binding of vertexBindings) {
-            pass.setVertexBuffer(binding.slot, binding.buffer, binding.offset, binding.size)
-          }
-          if (indexBinding) {
-            pass.setIndexBuffer(
-              indexBinding.buffer,
-              indexBinding.format,
-              indexBinding.offset,
-              indexBinding.size
+          if (desc.viewport) {
+            const vp = clampViewportToTarget(desc.viewport, w, h)
+            p.setViewport(
+              vp.x,
+              vp.y,
+              vp.width,
+              vp.height,
+              vp.minDepth,
+              vp.maxDepth
             )
           }
-          for (const binding of bindings) {
-            pass.setBindGroup(binding.index, binding.group)
+          if (desc.scissor) {
+            const sc = clampScissorRectToTarget(desc.scissor, w, h)
+            p.setScissorRect(sc.x, sc.y, sc.width, sc.height)
           }
-          if (viewport) {
-            pass.setViewport(
-              viewport.x,
-              viewport.y,
-              viewport.width,
-              viewport.height,
-              viewport.minDepth,
-              viewport.maxDepth
-            )
-          }
-          if (scissor) {
-            pass.setScissorRect(scissor.x, scissor.y, scissor.width, scissor.height)
-          }
-          if (draw.kind === "indexed") {
-            pass.drawIndexed(
-              draw.indexCount,
-              draw.instanceCount ?? 1,
-              draw.firstIndex ?? 0,
-              draw.baseVertex ?? 0,
-              draw.firstInstance ?? 0
+          const dr = desc.draw
+          if (dr.kind === "indexed") {
+            p.drawIndexed(
+              dr.indexCount,
+              dr.instanceCount ?? 1,
+              dr.firstIndex ?? 0,
+              dr.baseVertex ?? 0,
+              dr.firstInstance ?? 0
             )
           } else {
-            pass.draw(
-              draw.vertexCount,
-              draw.instanceCount ?? 1,
-              draw.firstVertex ?? 0,
-              draw.firstInstance ?? 0
+            p.draw(
+              dr.vertexCount,
+              dr.instanceCount ?? 1,
+              dr.firstVertex ?? 0,
+              dr.firstInstance ?? 0
             )
           }
           break
         }
-        case GPU_OP_DESTROY_RESOURCE: {
-          const buffer = buffers.get(descriptor.handle)
-          if (buffer) {
-            buffer.destroy()
-            buffers.delete(descriptor.handle)
+        case GPU_OP_DESTROY_RESOURCE:
+          bufs.get(c.handle)?.destroy()
+          bufs.delete(c.handle)
+          texs.get(c.handle)?.texture.destroy()
+          texs.delete(c.handle)
+          for (const [k, e] of impDepths) {
+            if (k.includes(`:${c.handle}:`)) {
+              e.t.destroy()
+              impDepths.delete(k)
+            }
           }
-          const texture = textures.get(descriptor.handle)
-          if (texture) {
-            texture.texture.destroy()
-            textures.delete(descriptor.handle)
-          }
-          shaderModules.delete(descriptor.handle)
-          pipelines.delete(descriptor.handle)
-          samplers.delete(descriptor.handle)
-          bindGroups.delete(descriptor.handle)
+          mods.delete(c.handle)
+          pipes.delete(c.handle)
+          samps.delete(c.handle)
+          bgs.delete(c.handle)
           break
-        }
         case GPU_OP_MAP_READBACK: {
-          const buffer = buffers.get(descriptor.handle)
-          const slot = descriptor.a
-          if (!buffer) {
-            completions.fail(slot, 2)
+          const b = bufs.get(c.handle)
+          if (!b) {
+            doneTbl.fail(c.a, 2)
             break
           }
-          const offset = descriptor.b
-          const size = descriptor.c
-          const destinationOffset = descriptor.d
-          pendingAsync += 1
-          buffer
-            .mapAsync(GPUMapMode.READ, offset, size)
-            .then(() => {
+          runAsync(
+            c.a,
+            b.mapAsync(GPUMapMode.READ, c.b, c.c).then(() => {
               try {
-                const mapped = new Uint8Array(buffer.getMappedRange(offset, size))
-                if (destinationOffset + mapped.byteLength > GPU_COMMAND_DATA_BYTES) {
-                  throw new RangeError("gpu readback destination exceeds arena")
+                const m = new Uint8Array(b.getMappedRange(c.b, c.c))
+                if (c.d + m.byteLength > GPU_COMMAND_DATA_BYTES) {
+                  throw new RangeError("readback exceeds arena")
                 }
                 new Uint8Array(
-                  options.gpuCommands,
-                  GPU_COMMAND_DATA_OFFSET + destinationOffset,
-                  mapped.byteLength
-                ).set(mapped)
-                buffer.unmap()
-                completions.complete(slot, 0, mapped.byteLength)
-              } catch (error) {
-                try {
-                  buffer.unmap()
-                } catch {
-                  // Buffer may already be unmapped.
-                }
-                completions.fail(slot, 2)
-                onError(error)
+                  opts.gpuCommands,
+                  GPU_COMMAND_DATA_OFFSET + c.d,
+                  m.byteLength
+                ).set(m)
+                return m.byteLength
+              } finally {
+                b.unmap()
               }
             })
-            .catch((error: unknown) => {
-              completions.fail(slot, 1)
-              onError(error)
-            })
-            .finally(() => {
-              pendingAsync -= 1
-            })
+          )
           break
         }
-        case GPU_OP_ON_SUBMITTED_WORK_DONE: {
-          const slot = descriptor.a
-          pendingAsync += 1
-          gpuDevice.queue
-            .onSubmittedWorkDone()
-            .then(() => {
-              completions.complete(slot, 0, 0)
-            })
-            .catch((error: unknown) => {
-              completions.fail(slot, 1)
-              onError(error)
-            })
-            .finally(() => {
-              pendingAsync -= 1
-            })
+        case GPU_OP_ON_SUBMITTED_WORK_DONE:
+          runAsync(
+            c.a,
+            d.queue.onSubmittedWorkDone().then(() => 0)
+          )
           break
-        }
         default:
-          console.warn(`unknown gpu command opcode: ${descriptor.opcode}`)
+          console.warn(`unknown gpu command opcode: ${c.opcode}`)
           break
       }
     }
 
-    const pump = createRingPump({
-      consumer,
-      process,
-      hasPendingAsync: () => pendingAsync > 0,
-      onError,
-    })
-
+    const pump = createRingPump(consumer, process, () => pending > 0, onErr)
     return {
       backend: "webgpu",
-      deviceLabel,
+      deviceLabel: label,
       uploadMode,
-      sharedBufferSourceSupported,
-      setSharedMemory(memory: WebAssembly.Memory) {
-        sharedMemory = memory
+      sharedBufferSourceSupported: sabOk,
+      setSharedMemory(memory) {
+        wasmMem = memory
       },
-      start() {
-        pump.start()
-      },
+      start: () => pump.start(),
       destroy() {
         pump.destroy()
-        endActivePass()
-        for (const buffer of buffers.values()) {
-          buffer.destroy()
+        endPass()
+        for (const b of bufs.values()) {
+          b.destroy()
         }
-        buffers.clear()
-        for (const record of textures.values()) {
-          record.texture.destroy()
+        for (const t of texs.values()) {
+          t.texture.destroy()
         }
-        textures.clear()
-        shaderModules.clear()
-        pipelines.clear()
-        samplers.clear()
-        bindGroups.clear()
-        depthTexture?.destroy()
-        depthTexture = null
-        depthView = null
-        builtInVertexBuffer.destroy()
+        for (const e of impDepths.values()) {
+          e.t.destroy()
+        }
+        dTex?.destroy()
+        demoVb.destroy()
         try {
-          context.unconfigure()
+          ctx.unconfigure()
+          d.destroy()
         } catch {
-          // Context may already be lost.
-        }
-        try {
-          device?.destroy()
-        } catch {
-          // Device may already be destroyed.
+          // ignore
         }
       },
     }
   } catch (error) {
     try {
-      device?.destroy()
+      dev?.destroy()
     } catch {
-      // Device may already be destroyed.
+      // ignore
     }
-    console.warn("WebGPU initialization failed, falling back to 2D in Render Worker:", error)
+    console.warn("WebGPU init failed, falling back to 2D:", error)
     return null
   }
 }
 
-function create2dExecutor(options: RenderExecutorOptions): RenderExecutor | null {
-  const context2d = options.canvas.getContext("2d")
-  if (!context2d) {
-    return null
+function createFallbackExecutor(opts: RenderExecutorOptions): RenderExecutor {
+  const ctx = opts.canvas.getContext("2d")
+  const backend: "2d" | "none" = ctx ? "2d" : "none"
+  let [w, h] = [opts.width, opts.height]
+  if (ctx) {
+    opts.canvas.width = w
+    opts.canvas.height = h
   }
-  let currentWidth = options.width
-  let currentHeight = options.height
-  if (options.canvas.width !== currentWidth || options.canvas.height !== currentHeight) {
-    options.canvas.width = currentWidth
-    options.canvas.height = currentHeight
-  }
-  const onError =
-    options.onError ?? ((error: unknown) => console.error("render executor error:", error))
-  const perf = makePerfState(options.onPerf, "2d", null, "n/a", currentWidth, currentHeight)
-  perf.initial()
-  const consumer = new GpuCommandRingConsumer(options.gpuCommands)
-  const completions = new GpuCompletionTable(options.gpuCommands)
-
-  const process = (descriptor: GpuCommandDescriptor): void => {
-    switch (descriptor.opcode) {
-      case GPU_OP_RESIZE: {
-        currentWidth = Math.max(1, descriptor.a | 0)
-        currentHeight = Math.max(1, descriptor.b | 0)
-        options.canvas.width = currentWidth
-        options.canvas.height = currentHeight
-        break
-      }
-      case GPU_OP_CLEAR: {
-        const [r, g, b] = unpackRgba(descriptor.a)
-        context2d.fillStyle = `rgb(${r}, ${g}, ${b})`
-        context2d.fillRect(0, 0, currentWidth, currentHeight)
-        break
-      }
-      case GPU_OP_DRAW: {
-        const hue = (performance.now() / 20) % 360
-        const cx = currentWidth / 2
-        const top = currentHeight * 0.225
-        const bottom = currentHeight * 0.725
-        const halfWidth = currentWidth * 0.275
-        context2d.beginPath()
-        context2d.moveTo(cx, top)
-        context2d.lineTo(cx - halfWidth, bottom)
-        context2d.lineTo(cx + halfWidth, bottom)
-        context2d.closePath()
-        context2d.fillStyle = `hsl(${hue}, 85%, 60%)`
-        context2d.fill()
-        context2d.fillStyle = "rgba(255,255,255,0.75)"
-        context2d.font = "16px monospace"
-        context2d.fillText("Portal2Web booted — Render Worker running (2D fallback)", 24, 36)
-        break
-      }
-      case GPU_OP_PRESENT: {
-        perf.frame(
-          performance.now(),
-          () => currentWidth,
-          () => currentHeight
-        )
-        recordGpuPresentedFrame(options.gpuCommands, descriptor.a)
-        break
-      }
-      case GPU_OP_MAP_READBACK:
-      case GPU_OP_ON_SUBMITTED_WORK_DONE: {
-        completions.fail(descriptor.a, 2)
-        break
-      }
-      default:
-        break
-    }
-  }
-
-  const pump = createRingPump({
-    consumer,
-    process,
-    hasPendingAsync: () => false,
-    onError,
-  })
-
-  return {
-    backend: "2d",
-    deviceLabel: null,
-    uploadMode: "n/a",
-    sharedBufferSourceSupported: null,
-    setSharedMemory() {},
-    start() {
-      pump.start()
-    },
-    destroy() {
-      pump.destroy()
-    },
-  }
-}
-
-function createNoneExecutor(options: RenderExecutorOptions): RenderExecutor {
-  const onError =
-    options.onError ?? ((error: unknown) => console.error("render executor error:", error))
-  const perf = makePerfState(options.onPerf, "none", null, "n/a", options.width, options.height)
-  perf.initial()
-  const consumer = new GpuCommandRingConsumer(options.gpuCommands)
-  const completions = new GpuCompletionTable(options.gpuCommands)
-  const pump = createRingPump({
-    consumer,
-    process(descriptor) {
+  const onErr =
+    opts.onError ?? ((e: unknown) => console.error("render error:", e))
+  const perfFrame = makePerf(opts.onPerf, backend, null, "n/a", w, h)
+  const doneTbl = new GpuCompletionTable(opts.gpuCommands)
+  const pump = createRingPump(
+    new GpuCommandRingConsumer(opts.gpuCommands),
+    (c) => {
       if (
-        descriptor.opcode === GPU_OP_MAP_READBACK ||
-        descriptor.opcode === GPU_OP_ON_SUBMITTED_WORK_DONE
+        c.opcode === GPU_OP_MAP_READBACK ||
+        c.opcode === GPU_OP_ON_SUBMITTED_WORK_DONE
       ) {
-        completions.fail(descriptor.a, 2)
+        doneTbl.fail(c.a, 2)
+      } else if (ctx && c.opcode === GPU_OP_RESIZE) {
+        w = Math.max(1, c.a | 0)
+        h = Math.max(1, c.b | 0)
+        opts.canvas.width = w
+        opts.canvas.height = h
+      } else if (ctx && c.opcode === GPU_OP_CLEAR) {
+        const [r, g, b] = unpackRgba(c.a)
+        ctx.fillStyle = `rgb(${r},${g},${b})`
+        ctx.fillRect(0, 0, w, h)
+      } else if (ctx && c.opcode === GPU_OP_PRESENT) {
+        perfFrame(performance.now(), w, h)
+        recordGpuPresentedFrame(opts.gpuCommands, c.a)
       }
     },
-    hasPendingAsync: () => false,
-    onError,
-  })
+    () => false,
+    onErr
+  )
   return {
-    backend: "none",
+    backend,
     deviceLabel: null,
     uploadMode: "n/a",
     sharedBufferSourceSupported: null,
     setSharedMemory() {},
-    start() {
-      pump.start()
-    },
-    destroy() {
-      pump.destroy()
-    },
+    start: () => pump.start(),
+    destroy: () => pump.destroy(),
   }
 }
 
 export async function createRenderExecutor(
   options: RenderExecutorOptions
 ): Promise<RenderExecutor> {
-  const webgpu = await createWebGpuExecutor(options)
-  if (webgpu) {
-    return webgpu
-  }
-  const fallback2d = create2dExecutor(options)
-  if (fallback2d) {
-    return fallback2d
-  }
-  return createNoneExecutor(options)
+  return (
+    (await createWebGpuExecutor(options)) ?? createFallbackExecutor(options)
+  )
 }

@@ -1,5 +1,4 @@
 import type {
-  PerfStats,
   RenderWorkerToMainMessage,
   ToRenderWorkerMessage,
 } from "../shared/protocol"
@@ -8,36 +7,35 @@ import { createRenderExecutor } from "./render-executor"
 import type { RenderExecutor } from "./render-executor"
 
 let executor: RenderExecutor | null = null
-let pendingSharedMemory: WebAssembly.Memory | null = null
+let pendingMem: WebAssembly.Memory | null = null
 let destroyed = false
-let lastReportedError: string | null = null
+let lastErr: string | null = null
 
-function postToMain(message: RenderWorkerToMainMessage): void {
-  self.postMessage(message)
+function post(m: RenderWorkerToMainMessage): void {
+  postMessage(m)
 }
 
-async function initRenderWorker(
-  message: Extract<ToRenderWorkerMessage, { type: "init" }>
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
+
+async function init(
+  m: Extract<ToRenderWorkerMessage, { type: "init" }>
 ): Promise<void> {
   try {
     const created = await createRenderExecutor({
-      canvas: message.canvas,
-      gpuCommands: message.gpuCommands,
-      width: message.width,
-      height: message.height,
-      onPerf: (perf: PerfStats) => {
-        postToMain({ type: "perf", perf })
-      },
-      onError: (error: unknown) => {
-        console.error("Render Worker executor error:", error)
-        const reason = error instanceof Error ? error.message : String(error)
-        writeGpuRendererStatus(message.gpuCommands, {
-          ready: true,
-          backend: "error",
-        })
-        if (reason !== lastReportedError) {
-          lastReportedError = reason
-          postToMain({
+      canvas: m.canvas,
+      gpuCommands: m.gpuCommands,
+      width: m.width,
+      height: m.height,
+      onPerf: (perf) => post({ type: "perf", perf }),
+      onError: (err) => {
+        console.error("Render Worker executor error:", err)
+        const reason = errMsg(err)
+        writeGpuRendererStatus(m.gpuCommands, { ready: true, backend: "error" })
+        if (reason !== lastErr) {
+          lastErr = reason
+          post({
             type: "state",
             state: "error",
             message: `render executor: ${reason}`,
@@ -50,16 +48,16 @@ async function initRenderWorker(
       return
     }
     executor = created
-    if (pendingSharedMemory) {
-      executor.setSharedMemory(pendingSharedMemory)
-      pendingSharedMemory = null
+    if (pendingMem) {
+      executor.setSharedMemory(pendingMem)
+      pendingMem = null
     }
-    writeGpuRendererStatus(message.gpuCommands, {
+    writeGpuRendererStatus(m.gpuCommands, {
       ready: true,
       backend: executor.backend,
       sharedBufferSourceSupported: executor.sharedBufferSourceSupported,
     })
-    postToMain({
+    post({
       type: "state",
       state: "running",
       backend: executor.backend,
@@ -69,41 +67,32 @@ async function initRenderWorker(
     })
     executor.start()
   } catch (error) {
-    writeGpuRendererStatus(message.gpuCommands, {
+    writeGpuRendererStatus(m.gpuCommands, {
       ready: true,
       backend: "error",
       sharedBufferSourceSupported: null,
     })
-    const reason = error instanceof Error ? error.message : String(error)
-    lastReportedError = reason
-    postToMain({ type: "state", state: "error", message: reason })
+    lastErr = errMsg(error)
+    post({ type: "state", state: "error", message: lastErr })
   }
 }
 
-self.addEventListener("message", (event: MessageEvent<ToRenderWorkerMessage>) => {
-  const message = event.data
-  switch (message.type) {
-    case "init": {
-      if (executor || destroyed) {
-        return
-      }
-      void initRenderWorker(message)
-      return
-    }
-    case "attachMemory": {
+addEventListener(
+  "message",
+  ({ data: m }: MessageEvent<ToRenderWorkerMessage>) => {
+    if (m.type === "init" && !executor && !destroyed) {
+      void init(m)
+    } else if (m.type === "attachMemory") {
       if (executor) {
-        executor.setSharedMemory(message.memory)
+        executor.setSharedMemory(m.memory)
       } else {
-        pendingSharedMemory = message.memory
+        pendingMem = m.memory
       }
-      return
-    }
-    case "destroy": {
+    } else if (m.type === "destroy") {
       destroyed = true
       executor?.destroy()
       executor = null
-      pendingSharedMemory = null
-      return
+      pendingMem = null
     }
   }
-})
+)

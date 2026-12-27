@@ -1,24 +1,17 @@
-	.type call_host,@function
+	.include "lifter/verify/fixtures/asm_common.inc"
 	.text
-	.globl add_arg
-	.type add_arg,@function
-add_arg:
+	.type call_host,@function
+FN add_arg
 	movl 4(%esp), %eax
 	addl $0x1234, %eax
 	ret
 	.size add_arg, .-add_arg
-
-	.globl helper_add
-	.type helper_add,@function
-helper_add:
+FN helper_add
 	movl 4(%esp), %eax
 	addl $0x10, %eax
 	ret
 	.size helper_add, .-helper_add
-
-	.globl stack_calc
-	.type stack_calc,@function
-stack_calc:
+FN stack_calc
 	pushl %ebp
 	movl %esp, %ebp
 	subl $16, %esp
@@ -27,23 +20,17 @@ stack_calc:
 	addl $3, -4(%ebp)
 	pushl -4(%ebp)
 	call helper_add
-	addl $4, %esp
 	movl %eax, -8(%ebp)
 	addl $5, -8(%ebp)
 	movl -8(%ebp), %eax
 	leave
 	ret
 	.size stack_calc, .-stack_calc
-
-	.globl root
-	.type root,@function
-root:
+FN root
 	pushl %ebp
 	movl %esp, %ebp
 	cmpl $1, g_skip_calls
 	je .Lskip_calls
-	# Dead at runtime (g_skip_calls=1) but still lifted so add_arg,
-	# stack_calc and helper_add are reachable from root in the BFS.
 	pushl $0
 	call add_arg
 	addl $4, %esp
@@ -59,13 +46,8 @@ root:
 	leave
 	ret
 	.size root, .-root
-
 	.data
 	.align 4
-	.globl g_skip_calls
-g_skip_calls:
-	.long 1
-	.globl g_root_result
-g_root_result:
-	.long 0
+PTR g_skip_calls, 1
+PTR g_root_result, 0
 	.section .note.GNU-stack,"",@progbits

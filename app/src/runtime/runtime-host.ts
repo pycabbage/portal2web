@@ -1,23 +1,34 @@
 import type { HostAllocator } from "../host/sdl/memory.ts"
-import { P2W_CLOCK_REALTIME } from "./abi.ts"
+import type { WasmDataInitMode, WasmModuleEntry } from "../shared/manifest.ts"
 import { createSharedRuntimeLayout } from "./shared-memory-layout.ts"
-import type { SharedRuntimeLayout, SharedRuntimeLayoutOptions } from "./shared-memory-layout.ts"
-import { SharedJobQueue } from "./shared-job-queue.ts"
-import { ThreadTable } from "./thread-table.ts"
-import type { TlsModuleSpec } from "./tls-layout.ts"
+import type {
+  LayoutSizingOptions,
+  SharedRuntimeLayout,
+} from "./shared-memory-layout.ts"
+import { SharedJobQueue, ThreadTable } from "./thread-table.ts"
+import type { AddressRange, NormalizedLinkedModule } from "./multi-module.ts"
 import { WasmImportResolver, runtimeExportNameSet } from "./wasm-imports.ts"
-import type { HostCdeclFunction, HostDirectFunction, WasmImportPlan } from "./wasm-imports.ts"
+import type {
+  HostCdeclFunction,
+  HostDirectFunction,
+  WasmImportPlan,
+} from "./wasm-imports.ts"
+import { instantiateWorkerInstance } from "./wasm-worker-instance.ts"
+import type {
+  WorkerInstanceResult,
+  WorkerTargetRuntime,
+} from "./wasm-worker-instance.ts"
 import {
+  compileWasmInput,
+  defaultClockNs,
   getI32Global,
   getWasmFunction,
-  hasWasmFunction,
-  isArrayBufferInput,
   isBrowserMainThread,
-  isMutableGlobal,
-  isWasmModuleInput,
+  setEntryStackPointer,
   setStackPointer,
-  setStackPointerIfPresent,
+  writeHostArgs,
 } from "./wasm-helpers.ts"
+import type { SharedShimOptions, WasmInput } from "./wasm-helpers.ts"
 import type { WorkerAdapter, WorkerConnection } from "./worker-adapter.ts"
 import type {
   RuntimeWorkerError,
@@ -25,51 +36,44 @@ import type {
   RuntimeWorkerOutbound,
 } from "./worker-main.ts"
 
-export type WasmInput = Uint8Array | ArrayBuffer | WebAssembly.Module
+export type { WasmInput }
 
-export interface RuntimeHostOptions {
+export interface RuntimeTargetInput {
+  readonly entry?: WasmModuleEntry
+  readonly module: WebAssembly.Module
+  readonly importPlan: WasmImportPlan
+  readonly modules?: ReadonlyArray<NormalizedLinkedModule>
+  readonly ranges?: ReadonlyArray<AddressRange>
+  readonly liftedEntryExportName?: string
+  readonly memoryInitExport?: string
+  readonly ctorsExport?: string
+  readonly dataInit?: WasmDataInitMode
+}
+
+export interface RuntimeHostOptions
+  extends LayoutSizingOptions, SharedShimOptions {
   readonly runtimeWasm: WasmInput
-  readonly targetWasm: WasmInput
+  readonly targetWasm?: WasmInput
+  readonly targetTargets?: ReadonlyArray<RuntimeTargetInput>
   readonly workerAdapter: WorkerAdapter
   readonly workerScript: string | URL
   readonly poolSize: number
-  readonly maxThreads?: number
-  readonly stackSize?: number
-  readonly serviceStackSize?: number
-  readonly tlsModules?: ReadonlyArray<TlsModuleSpec>
-  readonly userAreaSize?: number
-  readonly layoutBase?: number
-  readonly maxMemoryBytes?: number
-  readonly jobQueueCapacity?: number
   readonly entryExportName?: string
   readonly clock?: (clockId: number) => bigint
   readonly layout?: SharedRuntimeLayout
-  readonly initialPages?: number
-  readonly maxPages?: number
-  readonly staticImageBytes?: number
-  readonly heapBytes?: number
-  readonly hostHeapBytes?: number
   readonly hostFunctions?: Readonly<Record<string, HostCdeclFunction>>
   readonly hostAllocator?: HostAllocator
   readonly sdlImports?: Readonly<Record<string, HostDirectFunction>>
   readonly steamImports?: Readonly<Record<string, HostDirectFunction>>
-  readonly unresolvedPolicy?: "error" | "stub"
   readonly importResolver?: WasmImportResolver
   readonly importPlan?: WasmImportPlan
   readonly targetMode?: "invoke" | "lifted"
   readonly liftedEntryExportName?: string
   readonly targetBoot?: "none" | "immediate" | "deferred"
-  /** Run __init_memory_once before runtime init so passive data cannot clobber runtime BSS. */
   readonly earlyMemoryInit?: boolean
   readonly memoryInitExport?: string
   readonly ctorsExport?: string
   readonly allowMainThreadAtomicWait?: boolean
-  readonly sdlShared?: SharedArrayBuffer
-  readonly gpuCommands?: SharedArrayBuffer
-  readonly d3d9Shared?: SharedArrayBuffer
-  readonly d3d9Width?: number
-  readonly d3d9Height?: number
-  readonly d3d9FixtureShaders?: boolean
   readonly workerHostStubSymbols?: ReadonlyArray<string>
 }
 
@@ -78,499 +82,515 @@ export interface TargetOnceInitResult {
   readonly ctorsCalled: boolean
 }
 
-const DEFAULT_ENTRY_EXPORT = "p2w_invoke"
-const HOST_FRAME_BYTES = 64
-const DEFAULT_LIFTED_ENTRY = "run"
-const DEFAULT_MEMORY_INIT_EXPORT = "__init_memory_once"
-const CTOR_EXPORT_CANDIDATES = ["__wasm_call_ctors", "_initialize", "__wasm_init_memory"] as const
+const CTORS = [
+  "__wasm_call_ctors",
+  "_initialize",
+  "__wasm_init_memory",
+] as const
 
-function setEntryStackPointer(instance: WebAssembly.Instance, value: number): void {
-  setStackPointerIfPresent(instance, value)
-  const esp = instance.exports.esp
-  if (esp === undefined) {
-    return
-  }
-  if (!isMutableGlobal(esp) || typeof esp.value !== "number") {
-    throw new Error("wasm module esp export is not a mutable i32 global")
-  }
-  esp.value = value
+interface TargetMeta {
+  readonly runtime: WorkerTargetRuntime
+  readonly entry: WasmModuleEntry | undefined
+  readonly modules: ReadonlyArray<NormalizedLinkedModule>
+  readonly memoryInitExport: string
+  readonly ctorsExport: string | undefined
+  memoryInitCalled: boolean
+  ctorsCalled: boolean
 }
 
-async function compileWasm(input: WasmInput): Promise<WebAssembly.Module> {
-  if (isWasmModuleInput(input)) {
-    return input
-  }
-  if (isArrayBufferInput(input)) {
-    return WebAssembly.compile(new Uint8Array(input))
-  }
-  return WebAssembly.compile(input)
+function deferred() {
+  let resolve!: () => void
+  let reject!: (e: Error) => void
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
 }
-
-function defaultClock(clockId: number): bigint {
-  if (clockId === P2W_CLOCK_REALTIME) {
-    return BigInt(Date.now()) * 1_000_000n
-  }
-  return BigInt(Math.floor(performance.now() * 1_000_000))
-}
-
-function writeHostArgs(ints: Int32Array, scratch: number, args: ReadonlyArray<number>): void {
-  const base = scratch / 4
-  ints[base] = 0
-  for (let index = 0; index < args.length; index += 1) {
-    ints[base + 1 + index] = args[index] ?? 0
-  }
-}
-
-interface UnrefTimer {
-  unref(): void
-}
-
-function isUnrefTimer(value: unknown): value is UnrefTimer {
+function isUnref(v: unknown): v is { unref(): void } {
   return (
-    typeof value === "object" &&
-    value !== null &&
-    "unref" in value &&
-    typeof value.unref === "function"
+    typeof v === "object" &&
+    v !== null &&
+    "unref" in v &&
+    typeof v.unref === "function"
   )
 }
-
-function scheduleTimeout(callback: () => void, timeoutMs: number): void {
-  const timer: unknown = setTimeout(callback, timeoutMs)
-  if (isUnrefTimer(timer)) {
-    timer.unref()
-  }
+function withTimeout<T>(p: Promise<T>, ms: number, err?: string) {
+  return Promise.race([
+    p,
+    new Promise<undefined>((res, rej) => {
+      const id: unknown = setTimeout(
+        () => (err ? rej(new Error(err)) : res(undefined)),
+        ms
+      )
+      if (isUnref(id)) {
+        id.unref()
+      }
+    }),
+  ])
 }
-
-function noop(): void {}
-
-function noopError(_error: Error): void {}
-
-function parseWorkerOutbound(value: unknown): RuntimeWorkerOutbound | null {
-  if (typeof value !== "object" || value === null || !("type" in value)) {
+function parseOutbound(v: unknown): RuntimeWorkerOutbound | null {
+  if (
+    typeof v !== "object" ||
+    v === null ||
+    !("type" in v) ||
+    !("workerId" in v) ||
+    typeof v.workerId !== "number"
+  ) {
     return null
   }
-  if (value.type === "ready" && "workerId" in value && "runtimeVersion" in value) {
-    if (typeof value.workerId !== "number" || typeof value.runtimeVersion !== "number") {
-      return null
-    }
-    return { type: "ready", workerId: value.workerId, runtimeVersion: value.runtimeVersion }
+  const { workerId } = v
+  if (
+    v.type === "ready" &&
+    "runtimeVersion" in v &&
+    typeof v.runtimeVersion === "number"
+  ) {
+    return { type: "ready", workerId, runtimeVersion: v.runtimeVersion }
   }
-  if (value.type === "stopped" && "workerId" in value) {
-    if (typeof value.workerId !== "number") {
-      return null
-    }
-    return { type: "stopped", workerId: value.workerId }
+  if (v.type === "stopped") {
+    return { type: "stopped", workerId }
   }
-  if (value.type === "jobError" && "workerId" in value && "slot" in value && "message" in value) {
-    if (
-      typeof value.workerId !== "number" ||
-      typeof value.slot !== "number" ||
-      typeof value.message !== "string"
-    ) {
-      return null
-    }
-    return {
-      type: "jobError",
-      workerId: value.workerId,
-      slot: value.slot,
-      message: value.message,
-    }
+  if (
+    v.type === "jobError" &&
+    "slot" in v &&
+    typeof v.slot === "number" &&
+    "message" in v &&
+    typeof v.message === "string"
+  ) {
+    return { type: "jobError", workerId, slot: v.slot, message: v.message }
   }
   return null
 }
 
-interface WorkerState {
-  readonly connection: WorkerConnection
-  readonly ready: Promise<void>
-  readonly stopped: Promise<void>
-}
-
-/**
- * Orchestrates the shared WebAssembly.Memory, compiled modules, pre-warmed
- * Worker pool and SAB job queue. The main thread also gets its own runtime +
- * target instances so thread 0 can call pthread_create/join and spawn work onto
- * the pool without touching the DOM or posting hot-path messages.
- */
 export class RuntimeHost {
   readonly memory: WebAssembly.Memory
   readonly layout: SharedRuntimeLayout
   readonly threadTable: ThreadTable
-  readonly jobQueue: SharedJobQueue
-  readonly runtimeModule: WebAssembly.Module
-  readonly targetModule: WebAssembly.Module
-  readonly entryExportName: string
-  readonly importResolver: WasmImportResolver
-  readonly importPlan: WasmImportPlan
-  private readonly runtimeInstance: WebAssembly.Instance
-  private readonly entryInstance: WebAssembly.Instance
-  private readonly ints: Int32Array
-  private readonly adapter: WorkerAdapter
-  private readonly workerScript: string | URL
-  private readonly poolSize: number
-  private readonly clock: (clockId: number) => bigint
-  private readonly targetMode: "invoke" | "lifted"
-  private readonly liftedEntryExportName: string
-  private readonly memoryInitExport: string
-  private readonly ctorsExport: string | undefined
-  private readonly allowMainThreadAtomicWait: boolean
-  private readonly sdlShared: SharedArrayBuffer | undefined
-  private readonly gpuCommands: SharedArrayBuffer | undefined
-  private readonly d3d9Shared: SharedArrayBuffer | undefined
-  private readonly d3d9Width: number | undefined
-  private readonly d3d9Height: number | undefined
-  private readonly d3d9FixtureShaders: boolean
-  private readonly hostStubSymbols: ReadonlyArray<string>
-  private readonly workers: Array<WorkerState> = []
-  private readonly workerErrorList: Array<RuntimeWorkerError> = []
+  private readonly jobQueue: SharedJobQueue
+  private readonly rtMod: WebAssembly.Module
+  private readonly opts: RuntimeHostOptions
+  private readonly inst: WorkerInstanceResult
+  private readonly slots: Array<TargetMeta>
+  private readonly workers: Array<{
+    readonly conn: WorkerConnection
+    readonly ready: Promise<void>
+    readonly stopped: Promise<void>
+  }> = []
+  private readonly errList: Array<RuntimeWorkerError> = []
   private started = false
-  private memoryInitEarlyCalled = false
-  private targetInitResult: TargetOnceInitResult | null = null
+  private initRes: TargetOnceInitResult | null = null
+  private initErr: Error | null = null
 
   private constructor(
-    options: RuntimeHostOptions,
-    runtimeModule: WebAssembly.Module,
-    targetModule: WebAssembly.Module,
+    opts: RuntimeHostOptions,
+    rtMod: WebAssembly.Module,
+    targets: ReadonlyArray<RuntimeTargetInput>,
     layout: SharedRuntimeLayout,
-    importResolver: WasmImportResolver,
-    importPlan: WasmImportPlan
+    resolver: WasmImportResolver
   ) {
-    this.runtimeModule = runtimeModule
-    this.targetModule = targetModule
+    const primary = targets[0]
+    if (!primary) {
+      throw new Error("RuntimeHost requires at least one target module")
+    }
+    this.opts = opts
+    this.rtMod = rtMod
     this.layout = layout
     this.memory = layout.memory
-    this.ints = layout.ints
-    this.adapter = options.workerAdapter
-    this.workerScript = options.workerScript
-    this.poolSize = options.poolSize
-    this.entryExportName = options.entryExportName ?? DEFAULT_ENTRY_EXPORT
-    this.importResolver = importResolver
-    this.importPlan = importPlan
-    this.clock = options.clock ?? defaultClock
-    this.targetMode = options.targetMode ?? "invoke"
-    this.liftedEntryExportName = options.liftedEntryExportName ?? DEFAULT_LIFTED_ENTRY
-    this.memoryInitExport = options.memoryInitExport ?? DEFAULT_MEMORY_INIT_EXPORT
-    this.ctorsExport = options.ctorsExport
-    this.allowMainThreadAtomicWait = options.allowMainThreadAtomicWait ?? false
-    this.sdlShared = options.sdlShared
-    this.gpuCommands = options.gpuCommands
-    this.d3d9Shared = options.d3d9Shared
-    this.d3d9Width = options.d3d9Width
-    this.d3d9Height = options.d3d9Height
-    this.d3d9FixtureShaders = options.d3d9FixtureShaders === true
-    this.hostStubSymbols = options.workerHostStubSymbols ?? Object.keys(options.hostFunctions ?? {})
     this.threadTable = new ThreadTable(
       layout.buffer,
       layout.descBase,
       layout.descCount,
       layout.descStride
     )
-    this.jobQueue = new SharedJobQueue(layout.buffer, layout.jobQueueBase, layout.jobQueueCapacity)
-
-    let entryInstanceRef: WebAssembly.Instance | null = null
-    const callX86 = (addr: number, arg: number): number => {
-      if (!entryInstanceRef) {
-        return -1
-      }
-      const exportName = hasWasmFunction(entryInstanceRef, "p2w_invoke")
-        ? "p2w_invoke"
-        : hasWasmFunction(entryInstanceRef, this.liftedEntryExportName)
-          ? this.liftedEntryExportName
-          : null
-      if (!exportName) {
-        return -1
-      }
-      const fn = getWasmFunction(entryInstanceRef, exportName)
-      return Number(fn(addr, arg)) | 0
-    }
-    this.runtimeInstance = new WebAssembly.Instance(runtimeModule, {
-      env: {
+    this.jobQueue = new SharedJobQueue(
+      layout.buffer,
+      layout.jobQueueBase,
+      layout.jobQueueCapacity
+    )
+    const main = this.mainStack()
+    const frame = main.stackTop - 64
+    const [defLifted, defMemInit] = [
+      opts.liftedEntryExportName ?? "run",
+      opts.memoryInitExport ?? "__init_memory_once",
+    ]
+    this.inst = instantiateWorkerInstance(
+      {
         memory: layout.memory,
-        p2w_clock_ns: this.clock,
-        p2w_call_x86: callX86,
+        runtimeModule: rtMod,
+        targetModule: primary.module,
+        targets: targets.map((t, i) => ({
+          module: t.module,
+          importPlan: t.importPlan,
+          ranges: t.ranges,
+          liftedEntryExportName:
+            t.liftedEntryExportName ??
+            (i === 0 ? defLifted : (t.entry?.entryExport ?? defLifted)),
+        })),
+        clockNs: opts.clock ?? defaultClockNs,
+        importResolver: resolver,
+        importPlan: primary.importPlan,
+        defaultEntryEsp: frame,
+        serviceStackTop: main.serviceStackTop,
       },
+      {
+        callX86: (a, arg) =>
+          this.inst.hasAddress(a) ? this.inst.invokeAddress(a, arg) : -1,
+      }
+    )
+    this.slots = targets.map((t, i) => {
+      const runtime = this.inst.targets[i]
+      if (!runtime) {
+        throw new Error(`missing target runtime ${i}`)
+      }
+      const meta: TargetMeta = {
+        runtime,
+        entry: t.entry,
+        modules: t.modules ?? [],
+        memoryInitExport:
+          t.memoryInitExport ?? t.entry?.memoryInitExport ?? defMemInit,
+        ctorsExport: t.ctorsExport ?? t.entry?.ctorsExport ?? opts.ctorsExport,
+        memoryInitCalled: false,
+        ctorsCalled: false,
+      }
+      const early =
+        t.dataInit === "passive-once" || (i === 0 && opts.earlyMemoryInit)
+      if (early && runtime.exportNames.has(meta.memoryInitExport)) {
+        this.inst.runWithTarget(runtime, frame, (inst) => {
+          getWasmFunction(inst, meta.memoryInitExport)()
+          meta.memoryInitCalled = true
+        })
+      }
+      return meta
     })
-    const importObject = importResolver.instantiateImportObject(importPlan, {
-      memory: layout.memory,
-      runtimeExports: this.runtimeInstance.exports,
-    })
-    const entryInstance = new WebAssembly.Instance(targetModule, importObject)
-    this.entryInstance = entryInstance
-    entryInstanceRef = entryInstance
-    const mainStack = layout.slotStacks[0]
-    if (!mainStack) {
-      throw new Error("layout missing main thread stack")
+    this.resetStacks()
+    writeHostArgs(layout.ints, layout.mainScratchOffset, [layout.configPtr])
+    const rc =
+      Number(
+        getWasmFunction(
+          this.inst.runtimeInstance,
+          "p2w_runtime_init"
+        )(layout.mainScratchOffset)
+      ) | 0
+    if (rc !== 0) {
+      throw new Error(`p2w_runtime_init failed: ${rc}`)
     }
-    // Set a valid x86 ESP before early memory init / ctors so a p2w_call_x86
-    // callback during target initialization can dispatch p2w_invoke(addr, arg).
-    setEntryStackPointer(this.entryInstance, mainStack.stackTop - HOST_FRAME_BYTES)
-    if (options.earlyMemoryInit && hasWasmFunction(entryInstance, this.memoryInitExport)) {
-      getWasmFunction(entryInstance, this.memoryInitExport)()
-      this.memoryInitEarlyCalled = true
-    }
-
-    setStackPointer(this.runtimeInstance, mainStack.serviceStackTop)
-    writeHostArgs(this.ints, layout.mainScratchOffset, [layout.configPtr])
-    const init = getWasmFunction(this.runtimeInstance, "p2w_runtime_init")
-    const initResult = Number(init(layout.mainScratchOffset)) | 0
-    if (initResult !== 0) {
-      throw new Error(`p2w_runtime_init failed: ${initResult}`)
-    }
-    setStackPointer(this.runtimeInstance, mainStack.serviceStackTop)
-    setEntryStackPointer(this.entryInstance, mainStack.stackTop - HOST_FRAME_BYTES)
-    if ((options.targetBoot ?? "none") === "immediate") {
+    this.resetStacks()
+    if ((opts.targetBoot ?? "none") === "immediate") {
       this.initializeTargetOnce()
     }
   }
 
-  static async create(options: RuntimeHostOptions): Promise<RuntimeHost> {
-    const [runtimeModule, targetModule] = await Promise.all([
-      compileWasm(options.runtimeWasm),
-      compileWasm(options.targetWasm),
-    ])
-    const layout =
-      options.layout ??
-      createSharedRuntimeLayout({
-        poolSize: options.poolSize,
-        maxThreads: options.maxThreads,
-        stackSize: options.stackSize,
-        serviceStackSize: options.serviceStackSize,
-        tlsModules: options.tlsModules,
-        userAreaSize: options.userAreaSize,
-        layoutBase: options.layoutBase,
-        maxMemoryBytes: options.maxMemoryBytes,
-        initialPages: options.initialPages,
-        maxPages: options.maxPages,
-        staticImageBytes: options.staticImageBytes,
-        hostHeapBytes: options.hostHeapBytes,
-        jobQueueCapacity: options.jobQueueCapacity,
-      } satisfies SharedRuntimeLayoutOptions)
+  static async create(opts: RuntimeHostOptions): Promise<RuntimeHost> {
+    const rtMod = await compileWasmInput(opts.runtimeWasm)
+    const raw = opts.targetTargets
+    const compiled = raw?.length
+      ? await Promise.all(raw.map((t) => compileWasmInput(t.module)))
+      : opts.targetWasm
+        ? [await compileWasmInput(opts.targetWasm)]
+        : []
+    const primary = compiled[0]
+    if (!primary) {
+      throw new Error("RuntimeHost requires targetWasm or targetTargets")
+    }
+    const layout = opts.layout ?? createSharedRuntimeLayout(opts)
     const resolver =
-      options.importResolver ??
+      opts.importResolver ??
       new WasmImportResolver({
-        runtimeExportNames: runtimeExportNameSet(runtimeModule),
-        hostFunctions: options.hostFunctions,
-        sdlImports: options.sdlImports,
-        steamImports: options.steamImports,
-        unresolvedPolicy: options.unresolvedPolicy,
-        defaultStackSize: options.stackSize,
-        clockNs: options.clock,
-        hostAllocator: options.hostAllocator,
+        runtimeExportNames: runtimeExportNameSet(rtMod),
+        hostFunctions: opts.hostFunctions,
+        sdlImports: opts.sdlImports,
+        steamImports: opts.steamImports,
+        unresolvedPolicy: opts.unresolvedPolicy,
+        defaultStackSize: opts.stackSize,
+        clockNs: opts.clock,
+        hostAllocator: opts.hostAllocator,
       })
-    const plan = options.importPlan ?? resolver.plan(targetModule)
-    return new RuntimeHost(options, runtimeModule, targetModule, layout, resolver, plan)
+    const targets: Array<RuntimeTargetInput> = raw?.length
+      ? raw.map((t, i) => ({ ...t, module: compiled[i] ?? t.module }))
+      : [
+          {
+            module: primary,
+            importPlan: opts.importPlan ?? resolver.plan(primary),
+            liftedEntryExportName: opts.liftedEntryExportName,
+            memoryInitExport: opts.memoryInitExport,
+            ctorsExport: opts.ctorsExport,
+            dataInit: opts.earlyMemoryInit ? "passive-once" : undefined,
+          },
+        ]
+    return new RuntimeHost(opts, rtMod, targets, layout, resolver)
   }
 
-  private assertWaitContext(operation: string): void {
-    if (isBrowserMainThread() && !this.allowMainThreadAtomicWait) {
-      throw new Error(
-        `${operation}: blocking wasm Atomics.wait is unavailable on the browser main thread; instantiate RuntimeHost inside a dedicated Worker (Game/Logic Worker)`
-      )
-    }
-  }
-
-  /**
-   * Invoke a lifted target entry (default "run") on thread 0 with an x86
-   * stack pointer in the shared memory, returning the x86 EAX/ESP globals.
-   */
-  callLiftedEntry(
-    exportName = this.liftedEntryExportName,
-    esp?: number
-  ): { readonly eax: number; readonly esp: number } {
-    this.assertWaitContext(`callLiftedEntry(${exportName})`)
-    const mainStack = this.layout.slotStacks[0]
-    if (!mainStack) {
+  private mainStack() {
+    const s = this.layout.slotStacks[0]
+    if (!s) {
       throw new Error("layout missing main thread stack")
     }
-    const x86Esp = esp ?? mainStack.stackTop - HOST_FRAME_BYTES
-    setStackPointer(this.runtimeInstance, mainStack.serviceStackTop)
-    setEntryStackPointer(this.entryInstance, mainStack.stackTop - HOST_FRAME_BYTES)
-    getWasmFunction(this.entryInstance, exportName)(x86Esp)
-    setStackPointer(this.runtimeInstance, mainStack.serviceStackTop)
-    setEntryStackPointer(this.entryInstance, mainStack.stackTop - HOST_FRAME_BYTES)
-    return {
-      eax: getI32Global(this.entryInstance, "eax"),
-      esp: getI32Global(this.entryInstance, "esp"),
+    return s
+  }
+  private mainFrame(): number {
+    return this.mainStack().stackTop - 64
+  }
+  private assertWait(op: string): void {
+    if (isBrowserMainThread() && !this.opts.allowMainThreadAtomicWait) {
+      throw new Error(`${op}: Atomics.wait unavailable on browser main thread`)
     }
   }
-
-  /**
-   * Call the target module's once-only initialization exports
-   * (__init_memory_once / ctors) in boot order, exactly once on this host.
-   */
-  initializeTargetOnce(): TargetOnceInitResult {
-    if (this.targetInitResult) {
-      return this.targetInitResult
+  private resetStacks(): void {
+    const main = this.layout.slotStacks[0]
+    if (!main) {
+      return
     }
-    this.assertWaitContext("initializeTargetOnce")
-    const mainStack = this.layout.slotStacks[0]
-    if (!mainStack) {
-      throw new Error("layout missing main thread stack")
-    }
-    setStackPointer(this.runtimeInstance, mainStack.serviceStackTop)
-    setEntryStackPointer(this.entryInstance, mainStack.stackTop - HOST_FRAME_BYTES)
-    let memoryInitCalled = this.memoryInitEarlyCalled
-    if (!this.memoryInitEarlyCalled && hasWasmFunction(this.entryInstance, this.memoryInitExport)) {
-      getWasmFunction(this.entryInstance, this.memoryInitExport)()
-      memoryInitCalled = true
-    }
-    let ctorsCalled = false
-    const ctorsNames = this.ctorsExport ? [this.ctorsExport] : [...CTOR_EXPORT_CANDIDATES]
-    for (const name of ctorsNames) {
-      if (hasWasmFunction(this.entryInstance, name)) {
-        getWasmFunction(this.entryInstance, name)()
-        ctorsCalled = true
-        break
+    setStackPointer(this.inst.runtimeInstance, main.serviceStackTop)
+    const frame = main.stackTop - 64
+    for (const t of this.inst.targets) {
+      if (t.hasInstance()) {
+        setEntryStackPointer(t.getInstance(), frame)
       }
     }
-    setStackPointer(this.runtimeInstance, mainStack.serviceStackTop)
-    setEntryStackPointer(this.entryInstance, mainStack.stackTop - HOST_FRAME_BYTES)
-    this.targetInitResult = { memoryInitCalled, ctorsCalled }
-    return this.targetInitResult
   }
 
-  get targetInit(): TargetOnceInitResult | null {
-    return this.targetInitResult
+  hasLiftedAddress(addr: number): boolean {
+    return this.inst.hasAddress(addr)
+  }
+  invokeLiftedAddress(addr: number, arg: number, esp?: number): number {
+    this.assertWait("invokeLiftedAddress")
+    return this.inst.invokeAddress(addr, arg, esp)
+  }
+
+  private selectSlot(
+    sel: string | number | undefined,
+    exp: string
+  ): TargetMeta {
+    const slot = this.slots.find(
+      (s) =>
+        s.runtime.exportNames.has(exp) &&
+        (sel === undefined ||
+          (typeof sel === "number"
+            ? s.runtime.index === sel
+            : s.runtime.index === Number(sel) ||
+              s.entry?.id === sel ||
+              s.modules.some((m) => m.name === sel)))
+    )
+    if (!slot) {
+      getWasmFunction(this.inst.entryInstance, exp)
+      throw new Error(`target module missing export ${exp}`)
+    }
+    return slot
+  }
+
+  callLiftedEntry(
+    exportName = this.opts.liftedEntryExportName ?? "run",
+    esp?: number,
+    target?: string | number
+  ): { readonly eax: number; readonly esp: number } {
+    this.assertWait(`callLiftedEntry(${exportName})`)
+    const frame = this.mainFrame()
+    const slot = this.selectSlot(target, exportName)
+    this.inst.runWithTarget(slot.runtime, frame, (inst) => {
+      if (esp !== undefined) {
+        setEntryStackPointer(inst, esp)
+      }
+      getWasmFunction(inst, exportName)(esp ?? frame)
+    })
+    const inst = slot.runtime.getInstance()
+    return { eax: getI32Global(inst, "eax"), esp: getI32Global(inst, "esp") }
+  }
+
+  private runPhase(
+    frame: number,
+    flag: "memoryInitCalled" | "ctorsCalled",
+    getExp: (s: TargetMeta) => string | undefined
+  ): boolean {
+    let called = false
+    for (const s of this.slots) {
+      if (s[flag]) {
+        called = true
+        continue
+      }
+      const name = getExp(s)
+      if (name) {
+        this.inst.runWithTarget(s.runtime, frame, (i) =>
+          getWasmFunction(i, name)()
+        )
+        s[flag] = true
+        called = true
+      }
+    }
+    return called
+  }
+
+  initializeTargetOnce(): TargetOnceInitResult {
+    if (this.initRes) {
+      return this.initRes
+    }
+    if (this.initErr) {
+      throw this.initErr
+    }
+    this.assertWait("initializeTargetOnce")
+    const frame = this.mainFrame()
+    try {
+      const memoryInitCalled = this.runPhase(frame, "memoryInitCalled", (s) =>
+        s.runtime.exportNames.has(s.memoryInitExport)
+          ? s.memoryInitExport
+          : undefined
+      )
+      const ctorsCalled = this.runPhase(frame, "ctorsCalled", (s) =>
+        s.ctorsExport !== undefined
+          ? s.runtime.exportNames.has(s.ctorsExport)
+            ? s.ctorsExport
+            : undefined
+          : CTORS.find((n) => s.runtime.exportNames.has(n))
+      )
+      this.resetStacks()
+      this.initRes = { memoryInitCalled, ctorsCalled }
+      return this.initRes
+    } catch (error) {
+      this.resetStacks()
+      this.initErr = error instanceof Error ? error : new Error(String(error))
+      throw this.initErr
+    }
   }
 
   get workerErrors(): ReadonlyArray<RuntimeWorkerError> {
-    return this.workerErrorList
+    return this.errList
   }
-
   get poolReady(): boolean {
     return this.started
   }
-
   get workerSlotCount(): number {
     return this.workers.length
   }
 
-  /** Call a target-module export on the main thread (thread 0 context). */
   callTarget(exportName: string, ...args: Array<number>): number {
-    this.assertWaitContext(`callTarget(${exportName})`)
-    const mainStack = this.layout.slotStacks[0]
-    if (!mainStack) {
-      throw new Error("layout missing main thread stack")
+    this.assertWait(`callTarget(${exportName})`)
+    if (exportName === "p2w_has_addr") {
+      return this.inst.hasAddress(Number(args[0]) | 0) ? 1 : 0
     }
-    setStackPointer(this.runtimeInstance, mainStack.serviceStackTop)
-    setEntryStackPointer(this.entryInstance, mainStack.stackTop - HOST_FRAME_BYTES)
-    const fn = getWasmFunction(this.entryInstance, exportName)
-    return Number(fn(...args)) | 0
+    if (exportName === "p2w_invoke") {
+      return this.inst.invokeAddress(Number(args[0]) | 0, Number(args[1]) | 0)
+    }
+    return this.inst.runWithTarget(
+      this.selectSlot(undefined, exportName).runtime,
+      this.mainFrame(),
+      (i) => Number(getWasmFunction(i, exportName)(...args)) | 0
+    )
   }
 
-  /**
-   * Call a runtime cdecl stub on the main thread. inMainSlot=true places the
-   * cdecl frame inside slot 0's stack so the runtime resolves current tid=1;
-   * false uses the external scratch slot (init/attach helpers).
-   */
-  callRuntime(exportName: string, args: ReadonlyArray<number> = [], inMainSlot = true): number {
-    this.assertWaitContext(`callRuntime(${exportName})`)
-    const mainStack = this.layout.slotStacks[0]
-    if (!mainStack) {
-      throw new Error("layout missing main thread stack")
-    }
+  callRuntime(
+    exportName: string,
+    args: ReadonlyArray<number> = [],
+    inMainSlot = true
+  ): number {
+    this.assertWait(`callRuntime(${exportName})`)
     const scratch = inMainSlot
-      ? mainStack.stackTop - HOST_FRAME_BYTES
+      ? this.mainFrame()
       : this.layout.mainScratchOffset
-    setStackPointer(this.runtimeInstance, mainStack.serviceStackTop)
-    setEntryStackPointer(this.entryInstance, mainStack.stackTop - HOST_FRAME_BYTES)
-    writeHostArgs(this.ints, scratch, args)
-    return Number(getWasmFunction(this.runtimeInstance, exportName)(scratch)) | 0
+    this.resetStacks()
+    writeHostArgs(this.layout.ints, scratch, args)
+    try {
+      return (
+        Number(
+          getWasmFunction(this.inst.runtimeInstance, exportName)(scratch)
+        ) | 0
+      )
+    } finally {
+      this.resetStacks()
+    }
   }
 
-  /** Spawn and warm P dedicated Workers sharing the same Memory/Module. */
   async startPool(): Promise<void> {
-    if (this.started) {
-      return
-    }
-    if (this.poolSize === 0) {
+    const o = this.opts
+    if (this.started || o.poolSize === 0) {
       this.started = true
       return
     }
-    const mainStack = this.layout.slotStacks[0]
-    if (!mainStack) {
-      throw new Error("layout missing main thread stack")
+    const l = this.layout
+    const main = this.mainStack()
+    const primary = this.inst.targets[0]
+    if (!primary) {
+      throw new Error("missing primary target")
     }
-    for (let workerId = 0; workerId < this.poolSize; workerId += 1) {
-      const connection = this.adapter.createWorker(this.workerScript, {
-        name: `p2w-thread-${workerId}`,
+    const baseMsg = {
+      type: "init" as const,
+      memory: this.memory,
+      runtimeModule: this.rtMod,
+      targetModule: primary.module,
+      targets: this.inst.targets.map((t) => ({
+        module: t.module,
+        liftedEntryExportName: t.liftedEntryExportName,
+        ranges: t.ranges,
+      })),
+      layout: {
+        configPtr: l.configPtr,
+        jobQueueBase: l.jobQueueBase,
+        jobQueueCapacity: l.jobQueueCapacity,
+        descBase: l.descBase,
+        descCount: l.descCount,
+        descStride: l.descStride,
+        hostHeapBase: l.hostHeapBase,
+        hostHeapSize: l.hostHeapSize,
+      },
+      entryExportName: o.entryExportName ?? "p2w_invoke",
+      targetMode: o.targetMode ?? "invoke",
+      liftedEntryExportName: o.liftedEntryExportName ?? "run",
+      unresolvedPolicy: this.inst.importPlan.unresolved.length
+        ? ("stub" as const)
+        : ("error" as const),
+      sdlShared: o.sdlShared,
+      gpuCommands: o.gpuCommands,
+      d3d9Shared: o.d3d9Shared,
+      d3d9Width: o.d3d9Width,
+      d3d9Height: o.d3d9Height,
+      d3d9FixtureShaders: o.d3d9FixtureShaders === true,
+      hostStubSymbols:
+        o.workerHostStubSymbols ?? Object.keys(o.hostFunctions ?? {}),
+    }
+    for (let id = 0; id < o.poolSize; id += 1) {
+      const conn = o.workerAdapter.createWorker(o.workerScript, {
+        name: `p2w-thread-${id}`,
       })
-      let resolveReady: () => void = noop
-      let rejectReady: (error: Error) => void = noopError
-      const ready = new Promise<void>((resolve, reject) => {
-        resolveReady = resolve
-        rejectReady = reject
-      })
-      let resolveStopped: () => void = noop
-      const stopped = new Promise<void>((resolve) => {
-        resolveStopped = resolve
-      })
-      connection.port.onMessage((raw) => {
-        const message = parseWorkerOutbound(raw)
-        if (!message || message.workerId !== workerId) {
+      const [ready, stopped] = [deferred(), deferred()]
+      conn.port.onMessage((raw) => {
+        const msg = parseOutbound(raw)
+        if (!msg || msg.workerId !== id) {
           return
         }
-        if (message.type === "ready") {
-          resolveReady()
-          return
-        }
-        if (message.type === "stopped") {
-          resolveStopped()
-          return
-        }
-        this.workerErrorList.push(message)
-        if (message.slot < 0) {
-          rejectReady(new Error(`worker ${workerId}: ${message.message}`))
+        if (msg.type === "ready") {
+          ready.resolve()
+        } else if (msg.type === "stopped") {
+          stopped.resolve()
+        } else {
+          this.errList.push(msg)
+          if (msg.slot < 0) {
+            ready.reject(new Error(`worker ${id}: ${msg.message}`))
+          }
         }
       })
-      connection.port.onError?.((error) => {
-        rejectReady(error instanceof Error ? error : new Error(String(error)))
-      })
-      const initMessage: RuntimeWorkerInitMessage = {
-        type: "init",
-        memory: this.layout.memory,
-        runtimeModule: this.runtimeModule,
-        targetModule: this.targetModule,
-        configPtr: this.layout.configPtr,
-        workerId,
-        scratchOffset: this.layout.workerScratchOffsets[workerId] ?? this.layout.mainScratchOffset,
-        bootstrapStackTop: this.layout.bootstrapStackTops[workerId] ?? mainStack.serviceStackTop,
-        entryExportName: this.entryExportName,
-        jobQueueBase: this.layout.jobQueueBase,
-        jobQueueCapacity: this.layout.jobQueueCapacity,
-        descBase: this.layout.descBase,
-        descCount: this.layout.descCount,
-        descStride: this.layout.descStride,
-        targetMode: this.targetMode,
-        liftedEntryExportName: this.liftedEntryExportName,
-        targetImportBindings: this.importPlan.bindings.map((binding) => ({
-          module: binding.module,
-          name: binding.name,
-          kind: binding.kind,
-        })),
-        unresolvedPolicy: this.importPlan.unresolved.length > 0 ? "stub" : "error",
-        sdlShared: this.sdlShared,
-        gpuCommands: this.gpuCommands,
-        d3d9Shared: this.d3d9Shared,
-        d3d9Width: this.d3d9Width,
-        d3d9Height: this.d3d9Height,
-        d3d9FixtureShaders: this.d3d9FixtureShaders,
-        hostHeapBase: this.layout.hostHeapBase,
-        hostHeapSize: this.layout.hostHeapSize,
-        hostStubSymbols: this.hostStubSymbols,
+      conn.port.onError?.((err) =>
+        ready.reject(err instanceof Error ? err : new Error(String(err)))
+      )
+      const msg: RuntimeWorkerInitMessage = {
+        ...baseMsg,
+        workerId: id,
+        scratchOffset: l.workerScratchOffsets[id] ?? l.mainScratchOffset,
+        bootstrapStackTop: l.bootstrapStackTops[id] ?? main.serviceStackTop,
       }
-      connection.port.postMessage(initMessage)
-      this.workers.push({ connection, ready, stopped })
+      conn.port.postMessage(msg)
+      this.workers.push({
+        conn,
+        ready: ready.promise,
+        stopped: stopped.promise,
+      })
     }
-    let rejectTimeout: (error: Error) => void = noopError
-    const timeout = new Promise<never>((_resolve, reject) => {
-      rejectTimeout = reject
-    })
-    scheduleTimeout(() => rejectTimeout(new Error("timed out warming worker pool")), 10_000)
     try {
-      await Promise.race([Promise.all(this.workers.map((worker) => worker.ready)), timeout])
+      await withTimeout(
+        Promise.all(this.workers.map((w) => w.ready)),
+        10_000,
+        "timed out warming worker pool"
+      )
     } catch (error) {
-      for (const worker of this.workers) {
-        void worker.connection.terminate()
+      for (const w of this.workers) {
+        void w.conn.terminate()
       }
       this.workers.length = 0
       throw error
@@ -579,28 +599,18 @@ export class RuntimeHost {
   }
 
   async shutdown(): Promise<void> {
-    if (!this.started) {
-      for (const worker of this.workers) {
-        await worker.connection.terminate()
-      }
-      this.workers.length = 0
-      return
+    if (this.started) {
+      this.jobQueue.requestStop()
+      await withTimeout(Promise.all(this.workers.map((w) => w.stopped)), 2000)
+      this.started = false
     }
-    this.jobQueue.requestStop()
-    let timeoutResolve: () => void = noop
-    const stopTimeout = new Promise<void>((resolve) => {
-      timeoutResolve = resolve
-    })
-    scheduleTimeout(() => timeoutResolve(), 2000)
-    await Promise.race([Promise.all(this.workers.map((worker) => worker.stopped)), stopTimeout])
-    for (const worker of this.workers) {
+    for (const w of this.workers) {
       try {
-        await worker.connection.terminate()
+        await w.conn.terminate()
       } catch {
         // Worker may already have exited.
       }
     }
     this.workers.length = 0
-    this.started = false
   }
 }

@@ -1,44 +1,31 @@
 import type { HostAllocator, WasmMemory } from "../sdl/memory.ts"
 import {
   D3D9_INTERFACE_NAMES,
-  D3D9_INTERFACE_METHODS,
   methodCountOf,
   methodNameOf,
 } from "./interfaces.ts"
 import type { D3D9InterfaceName } from "./interfaces.ts"
-import type { D3D9HandleMetadata, D3D9HandleMetadataPatch, D3D9SharedState } from "./shared.ts"
+import type {
+  D3D9HandleMetadata,
+  D3D9HandleMetadataPatch,
+  D3D9SharedState,
+} from "./shared.ts"
 
-/** Synthetic trampoline base used when no loader resolver is supplied (tests). */
 export const DEFAULT_D3D9_TRAMPOLINE_BASE = 0x6d_00_00_00
 
 export type D3D9TrampolineResolver = (
-  interfaceName: D3D9InterfaceName,
+  iface: D3D9InterfaceName,
   slot: number,
-  methodName: string
+  method: string
 ) => number
-
-export type D3D9AdoptedObjectBuilder = (
-  interfaceName: D3D9InterfaceName,
-  metadata: D3D9HandleMetadata,
-  ptr: number
-) => object | undefined
 
 export interface D3D9ObjectRecord<T = unknown> {
   readonly ptr: number
   readonly vtablePtr: number
   readonly interfaceName: D3D9InterfaceName
-  /** Globally unique handle (also used as the GPU object handle for resources). */
   readonly handle: number
   refCount: number
   data: T
-}
-
-export interface D3D9ObjectManagerOptions {
-  readonly memory: WasmMemory
-  readonly allocator: HostAllocator
-  readonly resolveTrampoline?: D3D9TrampolineResolver
-  readonly sharedState?: D3D9SharedState
-  readonly adoptObject?: D3D9AdoptedObjectBuilder
 }
 
 export interface D3D9CreateObjectOptions {
@@ -47,412 +34,316 @@ export interface D3D9CreateObjectOptions {
   readonly metadata?: D3D9HandleMetadataPatch
 }
 
-function isObjectRecord<T>(record: D3D9ObjectRecord | undefined): record is D3D9ObjectRecord<T> {
-  return record !== undefined
+function isRec<T>(r: D3D9ObjectRecord | undefined): r is D3D9ObjectRecord<T> {
+  return r !== undefined
 }
 
-/** Narrows a record that already matched its interface to the interface data type. */
-export function asObjectRecord<T>(record: D3D9ObjectRecord): D3D9ObjectRecord<T> {
-  if (!isObjectRecord<T>(record)) {
+export function asObjectRecord<T>(r: D3D9ObjectRecord): D3D9ObjectRecord<T> {
+  if (!isRec<T>(r)) {
     throw new Error("D3D9 object record is undefined")
   }
-  return record
+  return r
 }
 
-/**
- * COM object manager: allocates wasm-side [vtablePtr, handle] objects, shared
- * per-interface vtables filled with loader trampoline addresses, and maps
- * object pointers to host-side records with reference counting.
- *
- * With sharedState, handles/refcounts/metadata live in the cross-Worker SAB;
- * lookup()/lookupByHandle() adopt objects created in another Worker realm via
- * the builder callback (the shim reconstructs its interface-specific data).
- */
 export class D3D9ObjectManager {
-  private readonly memory: WasmMemory
-  private readonly allocator: HostAllocator
-  private readonly resolveTrampoline?: D3D9TrampolineResolver
-  private readonly sharedState?: D3D9SharedState
-  private readonly adoptObject?: D3D9AdoptedObjectBuilder
+  private readonly mem: WasmMemory
+  private readonly alloc: HostAllocator
+  private readonly resolveTramp?: D3D9TrampolineResolver
+  private readonly shared?: D3D9SharedState
+  private readonly adoptFn?: (
+    iface: D3D9InterfaceName,
+    md: D3D9HandleMetadata,
+    ptr: number
+  ) => object | undefined
   private readonly vtables = new Map<D3D9InterfaceName, number>()
-  private readonly objects = new Map<number, D3D9ObjectRecord>()
-  private readonly objectsByHandle = new Map<number, D3D9ObjectRecord>()
-  /** Per-interface address -> slot map (custom resolvers may collide across interfaces). */
-  private readonly trampolineSlotsByInterface = new Map<D3D9InterfaceName, Map<number, number>>()
-  /** Address -> interface/slot only when globally unambiguous (non-colliding). */
-  private readonly trampolineSlots = new Map<
+  private readonly objs = new Map<number, D3D9ObjectRecord>()
+  private readonly byHandle = new Map<number, D3D9ObjectRecord>()
+  private readonly slotsByIface = new Map<
+    D3D9InterfaceName,
+    Map<number, number>
+  >()
+  private readonly trampSlots = new Map<
     number,
     { interfaceName: D3D9InterfaceName; slot: number }
   >()
-  private readonly ambiguousTrampolineSlots = new Set<number>()
-  private nextHandle = 1
+  private readonly ambig = new Set<number>()
+  private nextH = 1
 
-  constructor(options: D3D9ObjectManagerOptions) {
-    this.memory = options.memory
-    this.allocator = options.allocator
-    this.resolveTrampoline = options.resolveTrampoline
-    this.sharedState = options.sharedState
-    this.adoptObject = options.adoptObject
+  constructor(opts: {
+    readonly memory: WasmMemory
+    readonly allocator: HostAllocator
+    readonly resolveTrampoline?: D3D9TrampolineResolver
+    readonly sharedState?: D3D9SharedState
+    readonly adoptObject?: (
+      iface: D3D9InterfaceName,
+      md: D3D9HandleMetadata,
+      ptr: number
+    ) => object | undefined
+  }) {
+    this.mem = opts.memory
+    this.alloc = opts.allocator
+    this.resolveTramp = opts.resolveTrampoline
+    this.shared = opts.sharedState
+    this.adoptFn = opts.adoptObject
   }
 
   allocateGpuHandle(): number {
-    if (this.sharedState) {
-      return this.sharedState.allocHandle()
+    if (this.shared) {
+      return this.shared.allocHandle()
     }
-    const handle = this.nextHandle
-    this.nextHandle += 1
-    return handle
+    const h = this.nextH
+    this.nextH += 1
+    return h
   }
 
-  private defaultTrampoline(interfaceName: D3D9InterfaceName, slot: number): number {
-    const interfaceIndex = D3D9_INTERFACE_NAMES.indexOf(interfaceName)
-    return (DEFAULT_D3D9_TRAMPOLINE_BASE + interfaceIndex * 0x10_00 + slot * 4) >>> 0
-  }
-
-  private indexTrampolineAddress(
-    interfaceName: D3D9InterfaceName,
+  private indexTramp(
+    iface: D3D9InterfaceName,
     slot: number,
-    address: number,
-    interfaceSlots: Map<number, number>
+    addr: number,
+    map: Map<number, number>
   ): void {
-    if (!interfaceSlots.has(address)) {
-      interfaceSlots.set(address, slot)
+    if (!map.has(addr)) {
+      map.set(addr, slot)
     }
-    const entry = { interfaceName, slot }
-    if (this.ambiguousTrampolineSlots.has(address)) {
-      // Already known to be shared by multiple interfaces.
-    } else {
-      const existing = this.trampolineSlots.get(address)
-      if (existing) {
-        this.trampolineSlots.delete(address)
-        this.ambiguousTrampolineSlots.add(address)
-      } else {
-        this.trampolineSlots.set(address, entry)
-      }
-    }
-  }
-
-  private indexAdoptedVtable(interfaceName: D3D9InterfaceName, vtablePtr: number): void {
-    if (this.trampolineSlotsByInterface.has(interfaceName)) {
+    if (this.ambig.has(addr)) {
       return
     }
-    const count = methodCountOf(interfaceName)
-    const interfaceSlots = new Map<number, number>()
-    for (let slot = 0; slot < count; slot += 1) {
-      try {
-        const address = this.memory.u32(vtablePtr + slot * 4) >>> 0
-        this.indexTrampolineAddress(interfaceName, slot, address, interfaceSlots)
-      } catch {
-        break
-      }
+    if (this.trampSlots.has(addr)) {
+      this.trampSlots.delete(addr)
+      this.ambig.add(addr)
+    } else {
+      this.trampSlots.set(addr, { interfaceName: iface, slot })
     }
-    this.trampolineSlotsByInterface.set(interfaceName, interfaceSlots)
   }
 
-  vtableFor(interfaceName: D3D9InterfaceName): number {
-    const existing = this.vtables.get(interfaceName)
-    if (existing !== undefined) {
-      return existing
+  vtableFor(iface: D3D9InterfaceName): number {
+    const ex = this.vtables.get(iface)
+    if (ex !== undefined) {
+      return ex
     }
-    const count = methodCountOf(interfaceName)
-    const vtablePtr = this.allocator.alloc(count * 4)
-    const interfaceSlots = new Map<number, number>()
-    for (let slot = 0; slot < count; slot += 1) {
-      const methodName = methodNameOf(interfaceName, slot) ?? `method_${slot}`
-      const resolved =
-        this.resolveTrampoline?.(interfaceName, slot, methodName) ??
-        this.defaultTrampoline(interfaceName, slot)
-      const address = resolved >>> 0
-      this.memory.setU32(vtablePtr + slot * 4, address)
-      this.indexTrampolineAddress(interfaceName, slot, address, interfaceSlots)
+    const n = methodCountOf(iface)
+    const vt = this.alloc.alloc(n * 4)
+    const idx = D3D9_INTERFACE_NAMES.indexOf(iface)
+    const map = new Map<number, number>()
+    for (let s = 0; s < n; s += 1) {
+      const name = methodNameOf(iface, s) ?? `method_${s}`
+      const addr =
+        (this.resolveTramp?.(iface, s, name) ??
+          DEFAULT_D3D9_TRAMPOLINE_BASE + idx * 0x10_00 + s * 4) >>> 0
+      this.mem.setU32(vt + s * 4, addr)
+      this.indexTramp(iface, s, addr, map)
     }
-    this.trampolineSlotsByInterface.set(interfaceName, interfaceSlots)
-    this.vtables.set(interfaceName, vtablePtr)
-    return vtablePtr
+    this.slotsByIface.set(iface, map)
+    this.vtables.set(iface, vt)
+    return vt
   }
 
-  vtableSlot(interfaceName: D3D9InterfaceName, slot: number): number {
-    const vtablePtr = this.vtableFor(interfaceName)
-    return this.memory.u32(vtablePtr + slot * 4)
-  }
-
-  private decodeDefaultTrampoline(
-    address: number
+  private decodeDefault(
+    addr: number
   ): { interfaceName: D3D9InterfaceName; slot: number } | undefined {
-    const target = address >>> 0
-    if (target < DEFAULT_D3D9_TRAMPOLINE_BASE) {
+    const t = addr >>> 0
+    if (t < DEFAULT_D3D9_TRAMPOLINE_BASE) {
       return undefined
     }
-    const offset = target - DEFAULT_D3D9_TRAMPOLINE_BASE
-    const interfaceIndex = Math.floor(offset / 0x10_00)
-    const remainder = offset % 0x10_00
-    if (remainder % 4 !== 0) {
+    const off = t - DEFAULT_D3D9_TRAMPOLINE_BASE
+    const rem = off % 0x10_00
+    if (rem % 4 !== 0) {
       return undefined
     }
-    const slot = remainder / 4
-    const interfaceName = D3D9_INTERFACE_NAMES[interfaceIndex]
-    if (!interfaceName || slot >= methodCountOf(interfaceName)) {
-      return undefined
-    }
-    return { interfaceName, slot }
+    const slot = rem / 4
+    const iface = D3D9_INTERFACE_NAMES[Math.floor(off / 0x10_00)]
+    return iface && slot < methodCountOf(iface)
+      ? { interfaceName: iface, slot }
+      : undefined
   }
 
-  /**
-   * Resolve a call target to an interface/slot. When preferredInterface is
-   * known (from the this-pointer record), match only that interface's vtable
-   * slots first so slot-only custom resolvers (e.g. 0x70000000 + slot*4) do
-   * not collide across interfaces. Without a preferred interface, default
-   * 0x6d000xxx trampolines decode directly and custom addresses fall back to
-   * the globally unique map only when non-colliding.
-   */
   resolveTrampolineSlot(
-    address: number,
-    preferredInterface?: D3D9InterfaceName
+    addr: number,
+    pref?: D3D9InterfaceName
   ): { interfaceName: D3D9InterfaceName; slot: number } | undefined {
-    const target = address >>> 0
-    if (preferredInterface) {
-      const slot = this.trampolineSlotsByInterface.get(preferredInterface)?.get(target)
+    const t = addr >>> 0
+    if (pref) {
+      const slot = this.slotsByIface.get(pref)?.get(t)
       if (slot !== undefined) {
-        return { interfaceName: preferredInterface, slot }
+        return { interfaceName: pref, slot }
       }
-      const decoded = this.decodeDefaultTrampoline(target)
-      if (decoded && decoded.interfaceName === preferredInterface) {
-        return decoded
-      }
-      return undefined
+      const d = this.decodeDefault(t)
+      return d?.interfaceName === pref ? d : undefined
     }
-    const decoded = this.decodeDefaultTrampoline(target)
-    if (decoded) {
-      return decoded
-    }
-    const unique = this.trampolineSlots.get(target)
-    return unique
-  }
-
-  trampolineSlot(address: number): { interfaceName: D3D9InterfaceName; slot: number } | undefined {
-    return this.resolveTrampolineSlot(address)
+    return this.decodeDefault(t) ?? this.trampSlots.get(t)
   }
 
   createObject<T>(
-    interfaceName: D3D9InterfaceName,
+    iface: D3D9InterfaceName,
     data: T,
-    options?: D3D9CreateObjectOptions
+    opts?: D3D9CreateObjectOptions
   ): D3D9ObjectRecord<T> {
-    const vtablePtr = this.vtableFor(interfaceName)
-    const handle = options?.handle ?? this.allocateGpuHandle()
-    const refCount = options?.refCount ?? 1
-    const ptr = this.allocator.alloc(8)
-    this.memory.setU32(ptr, vtablePtr)
-    this.memory.setU32(ptr + 4, handle)
-    if (this.sharedState) {
-      const metadata = options?.metadata
-      this.sharedState.initHandle(handle, {
-        ...metadata,
-        interfaceName,
+    const vtablePtr = this.vtableFor(iface)
+    const handle = opts?.handle ?? this.allocateGpuHandle()
+    const refCount = opts?.refCount ?? 1
+    const ptr = this.alloc.alloc(8)
+    this.mem.setU32(ptr, vtablePtr)
+    this.mem.setU32(ptr + 4, handle)
+    if (this.shared) {
+      const md = opts?.metadata
+      this.shared.initHandle(handle, {
+        ...md,
+        interfaceName: iface,
         refCount,
-        gpuHandle: metadata?.gpuHandle ?? handle,
-        wasmPtr: metadata?.wasmPtr ?? ptr,
+        gpuHandle: md?.gpuHandle ?? handle,
+        wasmPtr: md?.wasmPtr ?? ptr,
       })
     }
-    const record: D3D9ObjectRecord<T> = {
+    const rec: D3D9ObjectRecord<T> = {
       ptr,
       vtablePtr,
-      interfaceName,
+      interfaceName: iface,
       handle,
       refCount,
       data,
     }
-    this.objects.set(ptr, record)
-    this.objectsByHandle.set(handle, record)
-    return record
+    this.objs.set(ptr, rec)
+    this.byHandle.set(handle, rec)
+    return rec
   }
 
-  private readHandleAt(ptr: number): number {
-    try {
-      return this.memory.u32(ptr + 4) >>> 0
-    } catch {
-      return 0
-    }
-  }
-
-  private syncLocalRecord<T>(record: D3D9ObjectRecord<T>): D3D9ObjectRecord<T> | undefined {
-    if (!this.sharedState) {
-      return record
-    }
-    const metadata = this.sharedState.readHandle(record.handle)
-    if (!metadata || !metadata.active) {
-      this.objects.delete(record.ptr)
-      this.objectsByHandle.delete(record.handle)
+  private sync<T>(
+    r: D3D9ObjectRecord | undefined
+  ): D3D9ObjectRecord<T> | undefined {
+    if (!r) {
       return undefined
     }
-    record.refCount = metadata.refCount
-    return record
+    if (this.shared) {
+      const md = this.shared.readHandle(r.handle)
+      if (!md?.active) {
+        this.objs.delete(r.ptr)
+        this.byHandle.delete(r.handle)
+        return undefined
+      }
+      r.refCount = md.refCount
+    }
+    return asObjectRecord<T>(r)
   }
 
-  private adoptRecord<T = unknown>(
-    handle: number,
-    metadata: D3D9HandleMetadata,
+  private adopt<T>(
+    h: number,
+    md: D3D9HandleMetadata,
     ptr: number
   ): D3D9ObjectRecord<T> | undefined {
-    if (!this.adoptObject) {
+    if (!this.adoptFn) {
       return undefined
     }
-    const existing = this.objectsByHandle.get(handle)
-    if (existing) {
-      const synced = this.syncLocalRecord(existing)
-      return synced ? asObjectRecord<T>(synced) : undefined
+    const ex = this.byHandle.get(h)
+    if (ex) {
+      return this.sync<T>(ex)
     }
-    const data = this.adoptObject(metadata.interfaceName, metadata, ptr)
+    const data = this.adoptFn(md.interfaceName, md, ptr)
     if (data === undefined) {
       return undefined
     }
-    let vtablePtr = 0
+    let vt = 0
     if (ptr !== 0) {
       try {
-        vtablePtr = this.memory.u32(ptr) >>> 0
+        vt = this.mem.u32(ptr) >>> 0
       } catch {
-        vtablePtr = 0
+        vt = 0
       }
     }
-    if (vtablePtr === 0) {
-      vtablePtr = this.vtableFor(metadata.interfaceName)
-    } else {
-      this.indexAdoptedVtable(metadata.interfaceName, vtablePtr)
+    if (vt === 0) {
+      vt = this.vtableFor(md.interfaceName)
+    } else if (!this.slotsByIface.has(md.interfaceName)) {
+      const map = new Map<number, number>()
+      const n = methodCountOf(md.interfaceName)
+      for (let s = 0; s < n; s += 1) {
+        try {
+          this.indexTramp(
+            md.interfaceName,
+            s,
+            this.mem.u32(vt + s * 4) >>> 0,
+            map
+          )
+        } catch {
+          break
+        }
+      }
+      this.slotsByIface.set(md.interfaceName, map)
     }
-    const record: D3D9ObjectRecord = {
+    const rec: D3D9ObjectRecord = {
       ptr,
-      vtablePtr,
-      interfaceName: metadata.interfaceName,
-      handle,
-      refCount: metadata.refCount,
+      vtablePtr: vt,
+      interfaceName: md.interfaceName,
+      handle: h,
+      refCount: md.refCount,
       data,
     }
     if (ptr !== 0) {
-      this.objects.set(ptr, record)
+      this.objs.set(ptr, rec)
     }
-    this.objectsByHandle.set(handle, record)
-    return asObjectRecord<T>(record)
+    this.byHandle.set(h, rec)
+    return asObjectRecord<T>(rec)
   }
 
   lookup<T = unknown>(ptr: number): D3D9ObjectRecord<T> | undefined {
-    const address = ptr >>> 0
-    const existing = this.objects.get(address)
-    if (existing) {
-      const synced = this.syncLocalRecord(existing)
-      return synced ? asObjectRecord<T>(synced) : undefined
+    const a = ptr >>> 0
+    const ex = this.objs.get(a)
+    if (ex) {
+      return this.sync<T>(ex)
     }
-    if (!this.sharedState || !this.adoptObject) {
+    if (!this.shared || !this.adoptFn) {
       return undefined
     }
-    const handle = this.readHandleAt(address)
-    if (handle === 0) {
+    try {
+      const h = this.mem.u32(a + 4) >>> 0
+      const md = h !== 0 ? this.shared.readHandle(h) : null
+      return md ? this.adopt<T>(h, md, a) : undefined
+    } catch {
       return undefined
     }
-    const metadata = this.sharedState.readHandle(handle)
-    if (!metadata) {
-      return undefined
-    }
-    return this.adoptRecord<T>(handle, metadata, address)
   }
 
   lookupByHandle<T = unknown>(handle: number): D3D9ObjectRecord<T> | undefined {
-    const normalized = handle >>> 0
-    const existing = this.objectsByHandle.get(normalized)
-    if (existing) {
-      const synced = this.syncLocalRecord(existing)
-      return synced ? asObjectRecord<T>(synced) : undefined
+    const h = handle >>> 0
+    const ex = this.byHandle.get(h)
+    if (ex) {
+      return this.sync<T>(ex)
     }
-    if (!this.sharedState || !this.adoptObject) {
-      return undefined
-    }
-    const metadata = this.sharedState.readHandle(normalized)
-    if (!metadata) {
-      return undefined
-    }
-    return this.adoptRecord<T>(normalized, metadata, metadata.wasmPtr >>> 0)
-  }
-
-  interfaceNameOf(ptr: number): D3D9InterfaceName | undefined {
-    const record = this.lookup(ptr)
-    if (record) {
-      return record.interfaceName
-    }
-    const entry = this.trampolineSlots.get(ptr >>> 0)
-    return entry?.interfaceName
+    const md = this.adoptFn ? this.shared?.readHandle(h) : null
+    return md ? this.adopt<T>(h, md, md.wasmPtr >>> 0) : undefined
   }
 
   addRef(ptr: number): number {
-    const record = this.lookup(ptr)
-    if (!record) {
+    const r = this.lookup(ptr)
+    if (!r) {
       return 0
     }
-    if (this.sharedState) {
-      const next = this.sharedState.addRefHandle(record.handle)
-      if (next === 0) {
-        return 0
-      }
-      record.refCount = next
-      return next
+    const next = this.shared
+      ? this.shared.addRefHandle(r.handle)
+      : r.refCount + 1
+    if (next > 0) {
+      r.refCount = next
     }
-    record.refCount += 1
-    return record.refCount
+    return next
   }
 
-  /** Decrements the COM refcount; returns the record when it reached zero. */
   release<T = unknown>(ptr: number): D3D9ObjectRecord<T> | undefined {
-    const record = this.lookup(ptr)
-    if (!record) {
+    const r = this.lookup(ptr)
+    if (!r) {
       return undefined
     }
-    if (this.sharedState) {
-      const remaining = this.sharedState.releaseHandle(record.handle)
-      if (remaining > 0) {
-        record.refCount = remaining
-        return undefined
-      }
-      record.refCount = 0
-      this.objects.delete(record.ptr)
-      this.objectsByHandle.delete(record.handle)
-      return asObjectRecord<T>(record)
-    }
-    record.refCount -= 1
-    if (record.refCount > 0) {
+    const rem = this.shared
+      ? this.shared.releaseHandle(r.handle)
+      : r.refCount - 1
+    if (rem > 0) {
+      r.refCount = rem
       return undefined
     }
-    this.objects.delete(record.ptr)
-    this.objectsByHandle.delete(record.handle)
-    return asObjectRecord<T>(record)
-  }
-
-  forceRemove<T = unknown>(ptr: number): D3D9ObjectRecord<T> | undefined {
-    const record = this.objects.get(ptr >>> 0)
-    if (!record) {
-      return undefined
-    }
-    this.objects.delete(record.ptr)
-    this.objectsByHandle.delete(record.handle)
-    if (this.sharedState) {
-      this.sharedState.clearHandle(record.handle)
-    }
-    return asObjectRecord<T>(record)
+    r.refCount = 0
+    this.objs.delete(r.ptr)
+    this.byHandle.delete(r.handle)
+    return asObjectRecord<T>(r)
   }
 
   allObjects(): ReadonlyArray<D3D9ObjectRecord> {
-    return [...this.objects.values()]
-  }
-
-  updateSharedMetadata(handle: number, patch: D3D9HandleMetadataPatch): void {
-    if (!this.sharedState) {
-      return
-    }
-    this.sharedState.updateHandle(handle, patch)
-  }
-
-  readSharedMetadata(handle: number): D3D9HandleMetadata | null {
-    return this.sharedState?.readHandle(handle) ?? null
-  }
-
-  methodCount(interfaceName: D3D9InterfaceName): number {
-    return D3D9_INTERFACE_METHODS[interfaceName].length
+    return [...this.objs.values()]
   }
 }

@@ -204,5 +204,5 @@ Rust (`.rs`) 行数:
 6. **入力/出力 location 写像**: PS2/VS2 はレジスタ番号ベース (`t#`->#、`v#`/`oD#`->8+#)、SM3 は DCL usage token ベース (`texcoordN`->N、`colorN`->8+N、その他は簡易写像)。D3D9 の VS3/PS3 セマンティクス全種と衝突解決は簡略化。fog/psize 等の特殊出力は固定 location 14/15。
 7. **サンプラ状態・固定機能状態・VS/PS 結合**: D3D9 の sampler filter/wrap/sRGB、alpha test/blend/depth/cull、VS-PS ペアの実際の combo/glbaseshaders 解決、pipeline cache キーは未実装 (周辺 shim の担当)。`glbaseshaders.cfg` の selector エンコードも未実装。
 8. **未対応 opcode**: 上記 38 種 (特に SM1.x `texbem`/`m*3x*`、`lit`/`dst` 等)。一部は 0 出現のため優先度低いが、別資産で出現した場合は追加が必要。
-9. **性能/キャッシュ**: 377k バリアントを一括 WGSL 生成すると GB 級。fxc ファイル/コンボ単位のオンデマンド変換 + キャッシュ、R2 配置は未実装 (DR-006/DR-008 の設計どおり次段)。
+9. **性能/キャッシュ**: 377k バリアントを一括 WGSL 生成すると GB 級。オフライン pack/index (`vcs pack`、SHA-256 key、重複排除、LZ4、全 corpus pack 711.9 MB / index 9.2 MB) と Runtime provider (`D3D9VcsShaderProvider`、AssetFS 互換同期 lazy load) は V19 で実装済み。実ブラウザ/実 GPU での実シェーダ描画と Worker プール直接解決は未検証。
 10. **`glbaseshaders.cfg`**: 178 エントリの解決 (case-insensitive 含む) と shaderapi shim への接続は本ユニットの範囲外。

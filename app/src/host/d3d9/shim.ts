@@ -5,13 +5,13 @@ import {
   GPU_BUFFER_USAGE_UNIFORM,
   GPU_BUFFER_USAGE_VERTEX,
   GPU_SPACE_ARENA,
+  GPU_SPACE_WASM_MEMORY,
   GPU_TEXTURE_FORMAT_RGBA8_UNORM,
   GpuCommandRecorder,
   createGpuCommandBuffer,
 } from "../../shared/gpu-command.ts"
 import { encodeGpuDescriptor } from "../../shared/gpu-pipeline.ts"
 import type {
-  GpuBindGroupDesc,
   GpuDrawPrimitivesDesc,
   GpuSamplerDesc,
 } from "../../shared/gpu-pipeline.ts"
@@ -22,16 +22,12 @@ import {
   D3D9_MAX_PIXEL_SHADER_CONST,
   D3D9_MAX_TEXTURE_STAGES,
   D3D9_MAX_VERTEX_SHADER_CONST,
-  D3DCLEAR_STENCIL,
-  D3DCLEAR_TARGET,
-  D3DCLEAR_ZBUFFER,
-  D3DCULL_CCW,
-  D3DDEVTYPE_HAL,
-  D3DDEVTYPE_REF,
-  D3DDEVTYPE_SW,
+  D3DDECLTYPE_D3DCOLOR,
+  D3DDECLTYPE_FLOAT1,
+  D3DDECLTYPE_FLOAT2,
+  D3DDECLTYPE_FLOAT3,
+  D3DDECLTYPE_FLOAT4,
   D3DDECLTYPE_UNUSED,
-  D3DISSUE_BEGIN,
-  D3DISSUE_END,
   D3DERR_INVALIDCALL,
   D3DERR_MOREDATA,
   D3DERR_NOTAVAILABLE,
@@ -39,13 +35,8 @@ import {
   D3DFMT_INDEX16,
   D3DFMT_INDEX32,
   D3DFMT_VERTEXDATA,
-  D3DGETDATA_FLUSH,
   D3DPOOL_DEFAULT,
-  D3DPOOL_SCRATCH,
-  D3DPOOL_SYSTEMMEM,
   D3DPRIM_TRIANGLEFAN,
-  D3DQUERYTYPE_EVENT,
-  D3DQUERYTYPE_TIMESTAMP,
   D3DRTYPE_INDEXBUFFER,
   D3DRTYPE_PIXELSHADER,
   D3DRTYPE_SURFACE,
@@ -53,22 +44,6 @@ import {
   D3DRTYPE_VERTEXBUFFER,
   D3DRTYPE_VERTEXDECLARATION,
   D3DRTYPE_VERTEXSHADER,
-  D3DSAMP_ADDRESSU,
-  D3DSAMP_ADDRESSV,
-  D3DSAMP_ADDRESSW,
-  D3DSAMP_BORDERCOLOR,
-  D3DSAMP_DMAPOFFSET,
-  D3DSAMP_ELEMENTINDEX,
-  D3DSAMP_MAGFILTER,
-  D3DSAMP_MAXANISOTROPY,
-  D3DSAMP_MAXMIPLEVEL,
-  D3DSAMP_MINFILTER,
-  D3DSAMP_MIPFILTER,
-  D3DSAMP_MIPMAPLODBIAS,
-  D3DSAMP_SRGBTEXTURE,
-  D3DTADDRESS_WRAP,
-  D3DTEXF_POINT,
-  D3DRS_SCISSORTESTENABLE,
   D3DUSAGE_DEPTHSTENCIL,
   D3DUSAGE_RENDERTARGET,
   D3D_SDK_VERSION,
@@ -83,6 +58,7 @@ import {
   packD3DColorToGpuRgba,
   surfaceByteSize,
   surfacePitch,
+  webgpuFormatOf,
 } from "./formats.ts"
 import { methodNameOf, slotOf } from "./interfaces.ts"
 import type { D3D9InterfaceName } from "./interfaces.ts"
@@ -97,7 +73,8 @@ import type {
   D3D9TrampolineResolver,
 } from "./object-manager.ts"
 import { GpuPayloadArena } from "./payload-arena.ts"
-import type { D3D9HandleMetadata, D3D9HandleMetadataPatch, D3D9SharedState } from "./shared.ts"
+import { D3D9_DS } from "./shared.ts"
+import type { D3D9HandleMetadata, D3D9SharedState } from "./shared.ts"
 import {
   buildBindGroupRequests,
   buildPipelineDescriptor,
@@ -107,13 +84,15 @@ import {
   vertexCountFor,
 } from "./pipeline.ts"
 import type { ConstantBufferHandles, VertexStreamState } from "./pipeline.ts"
-import { D3D9ShaderLibrary, measureD3D9ShaderBytecode, shaderKeyOf } from "./shader.ts"
+import {
+  D3D9ShaderLibrary,
+  measureD3D9ShaderBytecode,
+  shaderKeyOf,
+} from "./shader.ts"
 import type { D3D9ShaderStageSource } from "./shader.ts"
 import type {
   D3DAdapterIdentifier,
   D3DDisplayMode,
-  D3DLight9,
-  D3DMaterial9,
   D3DPresentParameters,
   D3DRect,
   D3DVertexElement9,
@@ -121,83 +100,116 @@ import type {
 } from "./structs.ts"
 import {
   DEFAULT_ADAPTER_IDENTIFIER,
-  DEFAULT_LIGHT9,
-  DEFAULT_MATERIAL9,
   DEFAULT_PRESENT_PARAMETERS,
   DEFAULT_VIEWPORT,
-  readLight9,
-  readMaterial9,
-  readMatrix,
   readPresentParameters,
   readRect,
   readVertexElements,
   readViewport,
   writeAdapterIdentifier,
   writeCaps,
-  writeClipStatus,
-  writeCreationParameters,
   writeDisplayMode,
-  writeGammaRamp,
-  writeIndexBufferDesc,
-  writeLight9,
   writeLockedRect,
-  writeMaterial9,
-  writeMatrix,
   writePresentParameters,
-  writeRasterStatus,
   writeRect,
-  writeSurfaceDesc,
-  writeVertexBufferDesc,
+  writeU32s,
   writeVertexElement9,
   writeViewport,
-  identityMatrix,
 } from "./structs.ts"
 
-const f32Scratch = new DataView(new ArrayBuffer(4))
-function bitsToFloat(bits: number): number {
-  f32Scratch.setUint32(0, bits >>> 0, true)
-  return f32Scratch.getFloat32(0, true)
-}
-function floatToBits(value: number): number {
-  f32Scratch.setFloat32(0, value, true)
-  return f32Scratch.getUint32(0, true)
+const f32 = new DataView(new ArrayBuffer(4))
+const enc = new TextEncoder()
+const CHUNK = 64 * 1024
+
+function bitsF32(b: number): number {
+  f32.setUint32(0, b >>> 0, true)
+  return f32.getFloat32(0, true)
 }
 
-function encodeVertexElements(elements: ReadonlyArray<D3DVertexElement9>): Uint8Array {
-  const bytes = new Uint8Array(elements.length * 8)
-  const view = new DataView(bytes.buffer)
-  for (let index = 0; index < elements.length; index += 1) {
-    const element = elements[index]
-    if (!element) {
-      continue
+function f32Bits(v: number): number {
+  f32.setFloat32(0, v, true)
+  return f32.getUint32(0, true)
+}
+
+function isSab(buf: ArrayBufferLike): boolean {
+  return (
+    typeof SharedArrayBuffer !== "undefined" &&
+    Object.getPrototypeOf(buf) === SharedArrayBuffer.prototype
+  )
+}
+
+function parseKv(spec: string): Record<number, number> {
+  const out: Record<number, number> = {}
+  for (const t of spec.split(" ")) {
+    const [k, v] = t.split(":")
+    out[Number(k)] = Number(v)
+  }
+  return out
+}
+
+const DEF_SAMP = parseKv("1:1 2:1 3:1 5:1 6:1 7:1 10:1")
+const DEF_RS = parseKv(
+  "7:1 8:3 14:1 19:2 20:1 22:3 23:4 25:8 58:255 59:255 " +
+    "161:1 168:15 171:1 193:4294967295 207:2 208:1 209:1"
+)
+const NOOP_OK = new Set(
+  (
+    "TestCooperativeLevel EvictManagedResources SetCursorProperties " +
+    "SetCursorPosition ShowCursor SetDialogBoxMode SetGammaRamp GetGammaRamp " +
+    "SetTransform GetTransform MultiplyTransform SetMaterial GetMaterial " +
+    "SetLight GetLight LightEnable GetLightEnable SetClipPlane GetClipPlane " +
+    "SetClipStatus GetClipStatus SetTextureStageState GetTextureStageState " +
+    "SetPaletteEntries GetPaletteEntries SetCurrentTexturePalette " +
+    "GetCurrentTexturePalette SetSoftwareVertexProcessing " +
+    "GetSoftwareVertexProcessing SetNPatchMode GetNPatchMode " +
+    "SetStreamSourceFreq BeginScene EndScene DrawRectPatch DrawTriPatch"
+  ).split(" ")
+)
+const STUB_OUT: Record<string, readonly [number, number]> = {
+  CreateCubeTexture: [D3DERR_NOTAVAILABLE, 5],
+  CreateVolumeTexture: [D3DERR_NOTAVAILABLE, 7],
+  CreateStateBlock: [E_NOTIMPL, 1],
+  EndStateBlock: [E_NOTIMPL, 0],
+}
+const FVF_TEX: ReadonlyArray<readonly [number, number]> = [
+  [D3DDECLTYPE_FLOAT2, 8],
+  [D3DDECLTYPE_FLOAT3, 12],
+  [D3DDECLTYPE_FLOAT4, 16],
+  [D3DDECLTYPE_FLOAT1, 4],
+]
+
+function fvfElements(fvf: number): Array<D3DVertexElement9> {
+  const out: Array<D3DVertexElement9> = []
+  let offset = 0
+  function push(u: number, ui: number, type: number, sz: number): void {
+    out.push({ stream: 0, offset, type, method: 0, usage: u, usageIndex: ui })
+    offset += sz
+  }
+  const pos = fvf & 0x0e
+  if (pos === 2 || pos === 4) {
+    push(
+      0,
+      0,
+      pos === 2 ? D3DDECLTYPE_FLOAT3 : D3DDECLTYPE_FLOAT4,
+      pos === 2 ? 12 : 16
+    )
+  }
+  for (const [m, u, ui, t, sz] of [
+    [0x10, 3, 0, D3DDECLTYPE_FLOAT3, 12],
+    [0x20, 4, 0, D3DDECLTYPE_FLOAT1, 4],
+    [0x40, 10, 0, D3DDECLTYPE_D3DCOLOR, 4],
+    [0x80, 10, 1, D3DDECLTYPE_D3DCOLOR, 4],
+  ] as const) {
+    if (fvf & m) {
+      push(u, ui, t, sz)
     }
-    const offset = index * 8
-    view.setUint16(offset, element.stream & 0xff_ff, true)
-    view.setUint16(offset + 2, element.offset & 0xff_ff, true)
-    view.setUint8(offset + 4, element.type & 0xff)
-    view.setUint8(offset + 5, element.method & 0xff)
-    view.setUint8(offset + 6, element.usage & 0xff)
-    view.setUint8(offset + 7, element.usageIndex & 0xff)
   }
-  return bytes
-}
-
-function decodeVertexElements(bytes: Uint8Array): Array<D3DVertexElement9> {
-  const count = Math.floor(bytes.byteLength / 8)
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  const elements: Array<D3DVertexElement9> = []
-  for (let index = 0; index < count; index += 1) {
-    const offset = index * 8
-    elements.push({
-      stream: view.getUint16(offset, true),
-      offset: view.getUint16(offset + 2, true),
-      type: view.getUint8(offset + 4),
-      method: view.getUint8(offset + 5),
-      usage: view.getUint8(offset + 6),
-      usageIndex: view.getUint8(offset + 7),
-    })
+  const tc = (fvf >>> 8) & 0xf
+  for (let i = 0; i < tc; i += 1) {
+    const [t, sz] = FVF_TEX[(fvf >>> (16 + i * 2)) & 3] ?? FVF_TEX[0]
+    push(5, i, t, sz)
   }
-  return elements
+  return out
 }
 
 export type D3D9Import = (...args: Array<number>) => number | void
@@ -215,11 +227,6 @@ export interface D3D9ShimOptions {
   readonly allocator: HostAllocator
   readonly gpuCommands?: SharedArrayBuffer
   readonly shaderLibrary?: D3D9ShaderLibrary
-  /**
-   * Optional cross-Worker state SAB. Shares handles, refcounts, creation
-   * metadata, payload arena, shader registry and Present frame IDs; device
-   * render states/stream bindings/constants remain per-Worker local.
-   */
   readonly sharedState?: D3D9SharedState
   readonly resolveTrampoline?: D3D9TrampolineResolver
   readonly adapterIdentifier?: D3DAdapterIdentifier
@@ -230,20 +237,9 @@ export interface D3D9ShimOptions {
   readonly onLog?: (message: string) => void
 }
 
-interface ResourceFields {
+interface ResFields {
   readonly devicePtr: number
   readonly resourceType: number
-  priority: number
-  readonly privateData: Map<string, Uint8Array>
-}
-
-function resourceFields(devicePtr: number, resourceType: number): ResourceFields {
-  return {
-    devicePtr,
-    resourceType,
-    priority: 0,
-    privateData: new Map(),
-  }
 }
 
 interface LockRegion {
@@ -252,18 +248,14 @@ interface LockRegion {
   readonly width: number
   readonly height: number
   readonly pitch: number
-  readonly flags: number
 }
 
-interface SurfaceData extends ResourceFields {
+interface SurfaceData extends ResFields {
   width: number
   height: number
   format: number
   usage: number
   pool: number
-  multiSampleType: number
-  multiSampleQuality: number
-  readonly texturePtr: number
   textureHandle: number
   readonly level: number
   readonly ownTexture: boolean
@@ -274,7 +266,7 @@ interface SurfaceData extends ResourceFields {
   lock: LockRegion | null
 }
 
-interface TextureData extends ResourceFields {
+interface TextureData extends ResFields {
   readonly width: number
   readonly height: number
   readonly levels: number
@@ -282,36 +274,21 @@ interface TextureData extends ResourceFields {
   readonly usage: number
   readonly pool: number
   readonly surfaces: Map<number, number>
-  lod: number
-  autoGenFilterType: number
 }
 
-interface BufferLock {
-  readonly offset: number
-  readonly size: number
-}
-
-interface VertexBufferData extends ResourceFields {
+interface BufferData extends ResFields {
   readonly size: number
   readonly usage: number
   readonly pool: number
-  readonly fvf: number
   readonly shadow: number
-  lock: BufferLock | null
-}
-
-interface IndexBufferData extends ResourceFields {
-  readonly size: number
-  readonly usage: number
-  readonly pool: number
+  readonly fvf: number
   readonly format: number
   readonly indexFormat: "uint16" | "uint32"
   readonly bytesPerIndex: number
-  readonly shadow: number
-  lock: BufferLock | null
+  lock: { readonly offset: number; readonly size: number } | null
 }
 
-interface ShaderData extends ResourceFields {
+interface ShaderData extends ResFields {
   readonly stage: "vertex" | "pixel"
   readonly key: string
   readonly bytecode: Uint8Array
@@ -319,48 +296,38 @@ interface ShaderData extends ResourceFields {
   moduleRecorded: boolean
 }
 
-interface VertexDeclarationData extends ResourceFields {
+interface VDeclData extends ResFields {
   readonly elements: ReadonlyArray<D3DVertexElement9>
 }
 
-interface QueryData extends ResourceFields {
+interface QueryData extends ResFields {
   readonly queryType: number
-  issueCount: number
-  beginCount: number
 }
 
-interface SwapChainData {
+interface SwapData {
   readonly devicePtr: number
 }
 
-interface ConstantShadows {
-  readonly vsFloat: Float32Array
-  readonly psFloat: Float32Array
-  readonly vsBool: Uint32Array
-  readonly psBool: Uint32Array
-  readonly vsInt: Int32Array
-  readonly psInt: Int32Array
-}
-
-interface DeviceData {
-  ptr: number
-  deviceHandle: number
+interface DeviceMeta {
+  readonly deviceHandle: number
   readonly d3d9Ptr: number
-  readonly adapterOrdinal: number
-  readonly deviceType: number
-  readonly focusWindow: number
-  readonly behaviorFlags: number
+  readonly creationParams: readonly [number, number, number, number]
   present: D3DPresentParameters
   swapChainPtr: number
   backBufferPtr: number
   frameId: number
-  inScene: boolean
+  readonly constantBuffers: ConstantBufferHandles
+  readonly constantBufferSizes: ConstantBufferHandles
+  readonly dummyTextureHandle: number
+}
+
+interface DeviceData {
+  ptr: number
+  readonly meta: DeviceMeta
   renderStates: Map<number, number>
   samplerStates: Map<number, Map<number, number>>
-  textureStageStates: Map<number, Map<number, number>>
   textures: Array<number>
   streams: Map<number, VertexStreamState>
-  streamFreqs: Map<number, number>
   indices: number
   indicesBaseVertex: number
   vertexShader: number
@@ -369,92 +336,57 @@ interface DeviceData {
   fvf: number
   viewport: D3DViewport9
   scissorRect: D3DRect
-  transforms: Map<number, Float32Array>
-  material: D3DMaterial9
-  lights: Map<number, D3DLight9>
-  lightEnabled: Map<number, boolean>
-  clipPlanes: Map<number, Float32Array>
   renderTargets: Map<number, number>
   depthStencil: number
-  cursorBitmap: number
-  cursorHotspotX: number
-  cursorHotspotY: number
-  cursorX: number
-  cursorY: number
-  cursorVisible: boolean
-  softwareVertexProcessing: boolean
-  npatchSegments: number
-  gammaRamp: Uint16Array
-  constantBuffers: ConstantBufferHandles
-  constantBufferSizes: ConstantBufferHandles
-  shadows: ConstantShadows
-  dummyTextureHandle: number
-  samplerCache: Map<string, number>
-  pipelineCache: Map<string, number>
-  bindGroupCache: Map<string, number>
-  ownedObjects: Set<number>
+  readonly shadows: {
+    readonly vsFloat: Float32Array
+    readonly psFloat: Float32Array
+    readonly vsBool: Uint32Array
+    readonly psBool: Uint32Array
+    readonly vsInt: Int32Array
+    readonly psInt: Int32Array
+  }
+  readonly samplerCache: Map<string, number>
+  readonly pipelineCache: Map<string, number>
+  readonly bindGroupCache: Map<string, number>
+  readonly owned: Set<number>
+  upVb: number
+  upVbSz: number
+  upIb: number
+  upIbSz: number
 }
 
-const DEFAULT_SAMPLER_STATES: Readonly<Record<number, number>> = {
-  [D3DSAMP_ADDRESSU]: D3DTADDRESS_WRAP,
-  [D3DSAMP_ADDRESSV]: D3DTADDRESS_WRAP,
-  [D3DSAMP_ADDRESSW]: D3DTADDRESS_WRAP,
-  [D3DSAMP_MAGFILTER]: D3DTEXF_POINT,
-  [D3DSAMP_MINFILTER]: D3DTEXF_POINT,
-  [D3DSAMP_MIPFILTER]: D3DTEXF_POINT,
-  [D3DSAMP_MAXANISOTROPY]: 1,
-  [D3DSAMP_SRGBTEXTURE]: 0,
-  [D3DSAMP_MAXMIPLEVEL]: 0,
-  [D3DSAMP_MIPMAPLODBIAS]: 0,
-  [D3DSAMP_BORDERCOLOR]: 0,
-  [D3DSAMP_ELEMENTINDEX]: 0,
-  [D3DSAMP_DMAPOFFSET]: 0,
+interface SharedPayload {
+  devicePtr?: number
+  resourceType?: number
+  device?: DeviceMeta
+  surface?: SurfaceData
+  texture?: Omit<TextureData, "surfaces">
+  buffer?: BufferData
+  shader?: {
+    stage: "vertex" | "pixel"
+    key: string
+    bytecode: Array<number>
+    moduleRecorded: boolean
+    source?: D3D9ShaderStageSource | null
+  }
+  decl?: ReadonlyArray<D3DVertexElement9>
+  query?: QueryData
 }
 
-const DEFAULT_RENDER_STATES: Readonly<Record<number, number>> = {
-  7: 1, // ZENABLE TRUE
-  8: 3, // FILLMODE SOLID
-  14: 1, // ZWRITEENABLE
-  15: 0, // ALPHATESTENABLE
-  19: 2, // SRCBLEND ONE
-  20: 1, // DESTBLEND ZERO
-  22: D3DCULL_CCW,
-  23: 4, // ZFUNC LESSEQUAL
-  24: 0, // ALPHAREF
-  25: 8, // ALPHAFUNC ALWAYS
-  27: 0, // ALPHABLENDENABLE
-  28: 0, // FOGENABLE
-  52: 0, // STENCILENABLE
-  57: 0, // STENCILREF
-  58: 0xff, // STENCILMASK
-  59: 0xff, // STENCILWRITEMASK
-  128: 0,
-  161: 1, // MULTISAMPLEANTIALIAS
-  168: 0xf, // COLORWRITEENABLE
-  171: 1, // BLENDOP ADD
-  174: 0, // SCISSORTESTENABLE
-  185: 0, // TWOSIDEDSTENCILMODE
-  193: 0xff_ff_ff_ff, // BLENDFACTOR
-  194: 0, // SRGBWRITEENABLE
-  195: 0, // DEPTHBIAS
-  206: 0, // SEPARATEALPHABLENDENABLE
-  207: 2, // SRCBLENDALPHA ONE
-  208: 1, // DESTBLENDALPHA ZERO
-  209: 1, // BLENDOPALPHA ADD
+function isPayload(v: unknown): v is SharedPayload {
+  return typeof v === "object" && v !== null
 }
 
-function defaultRenderState(state: number): number {
-  return DEFAULT_RENDER_STATES[state] ?? 0
-}
-
-function makeDeviceShadows(): ConstantShadows {
-  return {
-    vsFloat: new Float32Array(D3D9_MAX_VERTEX_SHADER_CONST * 4),
-    psFloat: new Float32Array(D3D9_MAX_PIXEL_SHADER_CONST * 4),
-    vsBool: new Uint32Array(D3D9_MAX_BOOL_CONST * 4),
-    psBool: new Uint32Array(D3D9_MAX_BOOL_CONST * 4),
-    vsInt: new Int32Array(D3D9_MAX_INT_CONST * 4),
-    psInt: new Int32Array(D3D9_MAX_INT_CONST * 4),
+function parsePayload(raw: string): SharedPayload | null {
+  if (!raw) {
+    return {}
+  }
+  try {
+    const v: unknown = JSON.parse(raw)
+    return isPayload(v) ? v : null
+  } catch {
+    return null
   }
 }
 
@@ -478,58 +410,48 @@ export class D3D9Shim {
   }
   private readonly devices = new Map<number, DeviceData>()
   private readonly stubMap = new Map<string, D3D9StubRecord>()
-  private readonly logs = new Set<string>()
   private readonly onStub?: (record: D3D9StubRecord) => void
   private readonly onLog?: (message: string) => void
-  private nextAdapterMode: D3DDisplayMode
+  private readonly adapterMode: D3DDisplayMode
 
-  constructor(options: D3D9ShimOptions) {
-    this.memory = options.memory
-    this.allocator = options.allocator
-    this.gpuCommands = options.gpuCommands ?? createGpuCommandBuffer()
-    this.sharedState = options.sharedState
+  constructor(opts: D3D9ShimOptions) {
+    this.memory = opts.memory
+    this.allocator = opts.allocator
+    this.gpuCommands = opts.gpuCommands ?? createGpuCommandBuffer()
+    this.sharedState = opts.sharedState
     this.recorder = new GpuCommandRecorder(this.gpuCommands)
     this.arena = new GpuPayloadArena(this.recorder, this.sharedState)
     this.om = new D3D9ObjectManager({
       memory: this.memory,
       allocator: this.allocator,
-      resolveTrampoline: options.resolveTrampoline,
+      resolveTrampoline: opts.resolveTrampoline,
       sharedState: this.sharedState,
       adoptObject: this.sharedState
-        ? (interfaceName, metadata, ptr) => this.adoptObject(interfaceName, metadata, ptr)
+        ? (name, md, ptr) => this.adoptObject(name, md, ptr)
         : undefined,
     })
-    this.shaderLibrary = options.shaderLibrary ?? new D3D9ShaderLibrary()
-    this.width = Math.max(1, options.width ?? 640)
-    this.height = Math.max(1, options.height ?? 480)
-    this.refreshRate = options.refreshRate ?? 60
-    this.adapterIdentifier = options.adapterIdentifier ?? DEFAULT_ADAPTER_IDENTIFIER
-    this.onStub = options.onStub
-    this.onLog = options.onLog
-    this.nextAdapterMode = {
+    this.shaderLibrary = opts.shaderLibrary ?? new D3D9ShaderLibrary()
+    this.width = Math.max(1, opts.width ?? 640)
+    this.height = Math.max(1, opts.height ?? 480)
+    this.refreshRate = opts.refreshRate ?? 60
+    this.adapterIdentifier =
+      opts.adapterIdentifier ?? DEFAULT_ADAPTER_IDENTIFIER
+    this.onStub = opts.onStub
+    this.onLog = opts.onLog
+    this.adapterMode = {
       width: this.width,
       height: this.height,
       refreshRate: this.refreshRate,
       format: D3DFMT_A8R8G8B8,
     }
     this.imports = {
-      Direct3DCreate9: (sdkVersion = D3D_SDK_VERSION) => this.direct3DCreate9(sdkVersion),
-      __d3d9_com_dispatch: (esp: number, slot: number) => this.dispatchEsp(esp, slot),
-      __d3d9_com_thiscall: (thisPtr: number, esp: number, slot: number) =>
-        this.dispatchThiscallEsp(thisPtr, esp, slot),
+      Direct3DCreate9: (v = D3D_SDK_VERSION) => this.direct3DCreate9(v),
+      __d3d9_com_dispatch: (esp, slot) => this.dispatchEsp(esp, slot),
+      __d3d9_com_thiscall: (t, esp, slot) =>
+        this.dispatchThiscallEsp(t, esp, slot),
     }
   }
 
-  toImportObject(moduleName = "env"): Record<string, Record<string, D3D9Import>> {
-    return { [moduleName]: this.imports }
-  }
-
-  /**
-   * Lifter cdecl host imports. Direct3DCreate9 uses the standard cdecl frame
-   * ([esp]=ret, [esp+4]=sdkVersion). __p2w_external_call receives the
-   * synthetic import frame from the lifter:
-   *   [esp]=lifted ret, [esp+4]=external target, [esp+8]=COM this, [esp+12..]=args.
-   */
   toCdeclHostImports(): Readonly<Record<string, (esp: number) => number>> {
     return {
       Direct3DCreate9: (esp: number) =>
@@ -538,2890 +460,1890 @@ export class D3D9Shim {
     }
   }
 
-  /** Lifter cdecl import object exposing Direct3DCreate9 and __p2w_external_call. */
-  toCdeclImportObject(moduleName = "env"): Record<string, Record<string, (esp: number) => number>> {
-    return {
-      [moduleName]: { ...this.toCdeclHostImports() },
-    }
-  }
-
   stubRecords(): ReadonlyArray<D3D9StubRecord> {
     return [...this.stubMap.values()]
   }
 
   stubCallCount(): number {
-    let total = 0
-    for (const record of this.stubMap.values()) {
-      total += record.count
+    let n = 0
+    for (const r of this.stubMap.values()) {
+      n += r.count
     }
-    return total
+    return n
   }
 
-  stubDistinctCount(): number {
-    return this.stubMap.size
-  }
-
-  private recordStub(
-    interfaceName: string,
+  private stub(
+    iface: string,
     slot: number,
-    methodName: string,
-    reason: string
-  ): void {
-    const key = `${interfaceName}.${methodName}`
-    const existing = this.stubMap.get(key)
-    if (existing) {
-      existing.count += 1
-      return
+    method: string,
+    reason: string,
+    hr = E_NOTIMPL
+  ): number {
+    const key = `${iface}.${method}`
+    const ex = this.stubMap.get(key)
+    if (ex) {
+      ex.count += 1
+    } else {
+      const rec = {
+        interfaceName: iface,
+        methodName: method,
+        slot,
+        reason,
+        count: 1,
+      }
+      this.stubMap.set(key, rec)
+      this.onStub?.(rec)
+      this.onLog?.(`d3d9 stub ${key}#${slot}: ${reason}`)
     }
-    const record: D3D9StubRecord = { interfaceName, methodName, slot, reason, count: 1 }
-    this.stubMap.set(key, record)
-    this.onStub?.(record)
-    this.logOnce(`stub:${key}`, `d3d9 stub ${key}#${slot}: ${reason}`)
+    return hr
   }
 
-  private logOnce(key: string, message: string): void {
-    if (this.logs.has(key)) {
-      return
+  private dStub(slot: number, m: string, r: string, hr = S_OK): number {
+    return this.stub("IDirect3DDevice9", slot, m, r, hr)
+  }
+
+  private word(addr: number): number {
+    const p = addr >>> 0
+    return p + 4 <= this.memory.byteLength ? this.memory.u32(p) : 0
+  }
+
+  private readArgs(base: number, n: number): Array<number> {
+    const out: Array<number> = []
+    for (let i = 0; i < n; i += 1) {
+      out.push(this.word((base + i * 4) >>> 0))
     }
-    this.logs.add(key)
-    this.onLog?.(message)
+    return out
+  }
+
+  private outPtr(out: number, ptr: number, addRef = true): number {
+    if (out !== 0) {
+      this.memory.setU32(out, ptr)
+      if (addRef && ptr !== 0) {
+        this.om.addRef(ptr)
+      }
+    }
+    return S_OK
+  }
+
+  private setU32(out: number, val: number): number {
+    if (out !== 0) {
+      this.memory.setU32(out, val)
+    }
+    return S_OK
+  }
+
+  private reqPtr(ptr: number, fn: () => void): number {
+    if (ptr === 0) {
+      return D3DERR_INVALIDCALL
+    }
+    fn()
+    return S_OK
   }
 
   direct3DCreate9(sdkVersion: number = D3D_SDK_VERSION): number {
-    return this.recorder.withProducerLock(() => this.direct3DCreate9Locked(sdkVersion))
-  }
-
-  private direct3DCreate9Locked(sdkVersion: number): number {
-    if (sdkVersion !== D3D_SDK_VERSION) {
-      this.logOnce(
-        `sdk:${sdkVersion}`,
-        `Direct3DCreate9: unexpected D3D_SDK_VERSION ${sdkVersion} (expected ${D3D_SDK_VERSION})`
-      )
-      return 0
-    }
-    const record = this.createTrackedObject<{ adapter: number }>("IDirect3D9", { adapter: 0 })
-    return record.ptr
+    return this.recorder.withProducerLock(() =>
+      sdkVersion === D3D_SDK_VERSION
+        ? this.createTracked("IDirect3D9", {}).ptr
+        : 0
+    )
   }
 
   invokeCom(thisPtr: number, slot: number, ...args: Array<number>): number {
     return this.recorder.withProducerLock(() => {
-      const record = this.om.lookup(thisPtr)
-      if (!record) {
-        return E_NOINTERFACE
-      }
-      return this.dispatchMethod(record.interfaceName, slot, thisPtr, args)
+      const r = this.om.lookup(thisPtr)
+      return r
+        ? this.dispatchLocked(r.interfaceName, slot, thisPtr, args)
+        : E_NOINTERFACE
     })
   }
 
   invokeMethod(
-    interfaceName: D3D9InterfaceName,
+    iface: D3D9InterfaceName,
     thisPtr: number,
-    methodName: string,
+    method: string,
     ...args: Array<number>
   ): number {
-    const slot = slotOf(interfaceName, methodName)
+    const slot = slotOf(iface, method)
     if (slot < 0) {
-      throw new Error(`unknown method ${interfaceName}::${methodName}`)
+      throw new Error(`unknown method ${iface}::${method}`)
     }
-    return this.dispatchMethod(interfaceName, slot, thisPtr, args)
-  }
-
-  /** Linux/GCC i386 COM ABI: this at [esp+4], args at [esp+8..]. */
-  dispatchEsp(esp: number, slot: number, argWords = 16): number {
-    return this.recorder.withProducerLock(() => {
-      const thisPtr = this.memory.u32(esp + 4)
-      const record = this.om.lookup(thisPtr)
-      if (!record) {
-        return E_NOINTERFACE
-      }
-      return this.dispatchFromStack(record.interfaceName, slot, esp, argWords)
-    })
-  }
-
-  dispatchFromStack(
-    interfaceName: D3D9InterfaceName,
-    slot: number,
-    esp: number,
-    argWords = 16
-  ): number {
-    return this.recorder.withProducerLock(() => {
-      const thisPtr = this.memory.u32(esp + 4)
-      const args: Array<number> = []
-      for (let index = 0; index < argWords; index += 1) {
-        const ptr = esp + 8 + index * 4
-        if (ptr + 4 > this.memory.byteLength) {
-          args.push(0)
-        } else {
-          args.push(this.memory.u32(ptr))
-        }
-      }
-      return this.dispatchMethod(interfaceName, slot, thisPtr, args)
-    })
-  }
-
-  /**
-   * Lifter external-call adapter for env.__p2w_external_call:
-   *   [esp]=lifted ret, [esp+4]=target, [esp+8]=this, [esp+12..]=method args.
-   * Derives the interface from the this-pointer object first so slot-only
-   * resolver addresses can collide across interfaces. Unknown targets never
-   * throw; they record a stub and return E_NOTIMPL/E_NOINTERFACE.
-   */
-  dispatchExternalEsp(esp: number, argWords = 16): number {
-    return this.recorder.withProducerLock(() => {
-      const sp = esp >>> 0
-      const readWord = (address: number): number => {
-        const ptr = address >>> 0
-        return ptr + 4 <= this.memory.byteLength ? this.memory.u32(ptr) : 0
-      }
-      const target = readWord((sp + 4) >>> 0) >>> 0
-      const thisPtr = readWord((sp + 8) >>> 0) >>> 0
-      const record = this.om.lookup(thisPtr)
-      if (!record) {
-        this.logOnce(
-          `external:this:${thisPtr.toString(16)}`,
-          `__p2w_external_call: unknown this pointer 0x${thisPtr.toString(16)} (target 0x${target.toString(16)})`
-        )
-        return E_NOINTERFACE
-      }
-      const resolved = this.om.resolveTrampolineSlot(target, record.interfaceName)
-      if (!resolved || resolved.interfaceName !== record.interfaceName) {
-        this.recordStub(
-          record.interfaceName,
-          -1,
-          `external_target_0x${target.toString(16)}`,
-          `unknown external trampoline target 0x${target.toString(16)}`
-        )
-        return E_NOTIMPL
-      }
-      const args: Array<number> = []
-      for (let index = 0; index < argWords; index += 1) {
-        args.push(readWord((sp + 12 + index * 4) >>> 0))
-      }
-      return this.dispatchMethod(record.interfaceName, resolved.slot, thisPtr, args)
-    })
-  }
-
-  /** MSVC thiscall adapter: this passed separately (ecx), args at [esp+4..]. */
-  dispatchThiscallEsp(thisPtr: number, esp: number, slot: number, argWords = 16): number {
-    return this.recorder.withProducerLock(() => {
-      const record = this.om.lookup(thisPtr)
-      if (!record) {
-        return E_NOINTERFACE
-      }
-      const args: Array<number> = []
-      for (let index = 0; index < argWords; index += 1) {
-        const ptr = esp + 4 + index * 4
-        if (ptr + 4 > this.memory.byteLength) {
-          args.push(0)
-        } else {
-          args.push(this.memory.u32(ptr))
-        }
-      }
-      return this.dispatchMethod(record.interfaceName, slot, thisPtr, args)
-    })
-  }
-
-  dispatchMethod(
-    interfaceName: D3D9InterfaceName,
-    slot: number,
-    thisPtr: number,
-    args: ReadonlyArray<number>
-  ): number {
     return this.recorder.withProducerLock(() =>
-      this.dispatchMethodLocked(interfaceName, slot, thisPtr, args)
+      this.dispatchLocked(iface, slot, thisPtr, args)
     )
   }
 
-  private dispatchMethodLocked(
-    interfaceName: D3D9InterfaceName,
+  dispatchEsp(esp: number, slot: number, n = 16): number {
+    return this.recorder.withProducerLock(() => {
+      const p = this.memory.u32(esp + 4)
+      const r = this.om.lookup(p)
+      return r
+        ? this.dispatchLocked(
+            r.interfaceName,
+            slot,
+            p,
+            this.readArgs(esp + 8, n)
+          )
+        : E_NOINTERFACE
+    })
+  }
+
+  dispatchExternalEsp(esp: number, n = 16): number {
+    return this.recorder.withProducerLock(() => {
+      const sp = esp >>> 0
+      const target = this.word((sp + 4) >>> 0) >>> 0
+      const thisPtr = this.word((sp + 8) >>> 0) >>> 0
+      const rec = this.om.lookup(thisPtr)
+      if (!rec) {
+        return E_NOINTERFACE
+      }
+      const res = this.om.resolveTrampolineSlot(target, rec.interfaceName)
+      if (!res || res.interfaceName !== rec.interfaceName) {
+        return this.stub(
+          rec.interfaceName,
+          -1,
+          `external_target_0x${target.toString(16)}`,
+          "unknown external target"
+        )
+      }
+      return this.dispatchLocked(
+        rec.interfaceName,
+        res.slot,
+        thisPtr,
+        this.readArgs((sp + 12) >>> 0, n)
+      )
+    })
+  }
+
+  dispatchThiscallEsp(
+    thisPtr: number,
+    esp: number,
+    slot: number,
+    n = 16
+  ): number {
+    return this.recorder.withProducerLock(() => {
+      const r = this.om.lookup(thisPtr)
+      return r
+        ? this.dispatchLocked(
+            r.interfaceName,
+            slot,
+            thisPtr,
+            this.readArgs(esp + 4, n)
+          )
+        : E_NOINTERFACE
+    })
+  }
+
+  private dispatchLocked(
+    iface: D3D9InterfaceName,
     slot: number,
     thisPtr: number,
     args: ReadonlyArray<number>
   ): number {
-    const methodName = methodNameOf(interfaceName, slot)
-    const record = this.om.lookup(thisPtr)
-    if (!record || record.interfaceName !== interfaceName) {
+    const method = methodNameOf(iface, slot)
+    const rec = this.om.lookup(thisPtr)
+    if (!rec || rec.interfaceName !== iface) {
       return E_NOINTERFACE
     }
-    if (methodName === undefined) {
-      this.recordStub(
-        interfaceName,
-        slot,
-        `slot_${slot}`,
-        "vtable slot beyond interface definition"
-      )
-      return E_NOTIMPL
+    if (!method) {
+      return this.stub(iface, slot, `slot_${slot}`, "vtable slot OOB")
     }
-    const arg = (index: number): number => args[index] ?? 0
-    if (methodName === "QueryInterface") {
-      // d3d9.h: QueryInterface(REFIID riid=0, void** ppvObject=1).
-      // Keep a single-argument shorthand for direct invokeCom unit callers.
-      const ppvObject = args.length === 1 ? arg(0) : arg(1)
-      if (ppvObject === 0) {
-        return D3DERR_INVALIDCALL
-      }
-      this.memory.setU32(ppvObject, thisPtr)
-      this.om.addRef(thisPtr)
-      return S_OK
+    function arg(i: number): number {
+      return args[i] ?? 0
     }
-    if (methodName === "AddRef") {
+    if (method === "QueryInterface") {
+      const ppv = args.length === 1 ? arg(0) : arg(1)
+      return ppv === 0 ? D3DERR_INVALIDCALL : this.outPtr(ppv, thisPtr)
+    }
+    if (method === "AddRef") {
       return this.om.addRef(thisPtr)
     }
-    if (methodName === "Release") {
-      return this.releaseObject(thisPtr)
+    if (method === "Release") {
+      return this.releaseObj(thisPtr)
     }
-    switch (interfaceName) {
+    switch (iface) {
       case "IDirect3D9":
-        return this.dispatchDirect3D9(record, slot, methodName, arg)
+        return this.dispatchD3D9(rec, slot, method, arg)
       case "IDirect3DDevice9":
-        return this.dispatchDevice9(record, slot, methodName, arg)
+        return this.dispatchDevice9(rec, slot, method, arg)
       case "IDirect3DSwapChain9":
-        return this.dispatchSwapChain(asObjectRecord<SwapChainData>(record), slot, methodName, arg)
-      case "IDirect3DTexture9":
-        return this.dispatchTexture(asObjectRecord<TextureData>(record), slot, methodName, arg)
-      case "IDirect3DCubeTexture9":
-      case "IDirect3DVolumeTexture9":
-        return this.dispatchOtherTexture(record, slot, methodName, arg)
-      case "IDirect3DSurface9":
-        return this.dispatchSurface(asObjectRecord<SurfaceData>(record), slot, methodName, arg)
-      case "IDirect3DVertexBuffer9":
-        return this.dispatchVertexBuffer(
-          asObjectRecord<VertexBufferData>(record),
+        return this.dispatchSwapChain(
+          asObjectRecord<SwapData>(rec),
           slot,
-          methodName,
+          method,
           arg
         )
-      case "IDirect3DIndexBuffer9":
-        return this.dispatchIndexBuffer(
-          asObjectRecord<IndexBufferData>(record),
+      case "IDirect3DTexture9":
+        return this.dispatchTexture(
+          asObjectRecord<TextureData>(rec),
           slot,
-          methodName,
+          method,
           arg
+        )
+      case "IDirect3DSurface9":
+        return this.dispatchSurface(
+          asObjectRecord<SurfaceData>(rec),
+          slot,
+          method,
+          arg
+        )
+      case "IDirect3DVertexBuffer9":
+      case "IDirect3DIndexBuffer9":
+        return this.dispatchBuffer(
+          asObjectRecord<BufferData>(rec),
+          slot,
+          method,
+          arg,
+          iface === "IDirect3DIndexBuffer9"
         )
       case "IDirect3DVertexShader9":
       case "IDirect3DPixelShader9":
-        return this.dispatchShader(asObjectRecord<ShaderData>(record), slot, methodName, arg)
-      case "IDirect3DVertexDeclaration9":
-        return this.dispatchVertexDeclaration(
-          asObjectRecord<VertexDeclarationData>(record),
+        return this.dispatchShader(
+          asObjectRecord<ShaderData>(rec),
           slot,
-          methodName,
+          method,
+          arg
+        )
+      case "IDirect3DVertexDeclaration9":
+        return this.dispatchDecl(
+          asObjectRecord<VDeclData>(rec),
+          slot,
+          method,
           arg
         )
       case "IDirect3DQuery9":
-        return this.dispatchQuery(asObjectRecord<QueryData>(record), slot, methodName, arg)
-      case "IDirect3DStateBlock9":
-        if (methodName === "Capture" || methodName === "Apply") {
-          this.recordStub(
-            interfaceName,
-            slot,
-            methodName,
-            "state blocks are unused by shaderapivk source"
-          )
-          return S_OK
-        }
-        return this.dispatchResourceCore(record, slot, methodName, arg, 0) ?? E_NOTIMPL
+        return this.dispatchQuery(
+          asObjectRecord<QueryData>(rec),
+          slot,
+          method,
+          arg
+        )
       default:
-        this.recordStub(interfaceName, slot, methodName, "interface not handled")
-        return E_NOTIMPL
+        return (
+          this.dispatchResource(rec, method, arg) ??
+          this.stub(iface, slot, method, "unimplemented")
+        )
     }
   }
 
-  private releaseObject(ptr: number): number {
-    const record = this.om.lookup(ptr)
-    if (!record) {
+  private releaseObj(ptr: number): number {
+    const rec = this.om.lookup(ptr)
+    if (!rec) {
       return 0
     }
-    const destroyed = this.om.release(ptr)
-    if (destroyed) {
-      this.cleanupObject(destroyed)
+    const dead = this.om.release(ptr)
+    if (dead) {
+      this.cleanupObj(dead)
       return 0
     }
-    return record.refCount
+    return rec.refCount
   }
 
-  private releaseChildObject(ptr: number): void {
-    if (ptr === 0) {
-      return
-    }
-    const destroyed = this.om.release(ptr)
-    if (destroyed) {
-      this.cleanupObject(destroyed)
+  private releaseChild(ptr: number): void {
+    const dead = ptr !== 0 ? this.om.release(ptr) : undefined
+    if (dead) {
+      this.cleanupObj(dead)
     }
   }
 
-  private cleanupObject(record: D3D9ObjectRecord): void {
-    switch (record.interfaceName) {
+  private cleanupObj(rec: D3D9ObjectRecord): void {
+    switch (rec.interfaceName) {
       case "IDirect3DDevice9": {
-        const device = this.devices.get(record.ptr)
-        if (device) {
-          // The device owns its swap chain (including the back buffer) and all
-          // resources created through it; releasing them avoids leaking live
-          // COM records when the app only releases IDirect3DDevice9.
-          this.releaseChildObject(device.swapChainPtr)
-          for (const ownedPtr of device.ownedObjects) {
-            this.releaseChildObject(ownedPtr)
-          }
-          device.ownedObjects.clear()
-          this.recorder.recordDestroyResource(device.constantBuffers.vsFloat)
-          this.recorder.recordDestroyResource(device.constantBuffers.vsBool)
-          this.recorder.recordDestroyResource(device.constantBuffers.vsInt)
-          this.recorder.recordDestroyResource(device.constantBuffers.psFloat)
-          this.recorder.recordDestroyResource(device.constantBuffers.psBool)
-          this.recorder.recordDestroyResource(device.constantBuffers.psInt)
-          this.recorder.recordDestroyResource(device.dummyTextureHandle)
-          this.devices.delete(record.ptr)
+        const d = this.devices.get(rec.ptr)
+        if (!d) {
+          break
         }
+        this.releaseChild(d.meta.swapChainPtr)
+        for (const p of d.owned) {
+          this.releaseChild(p)
+        }
+        d.owned.clear()
+        this.sharedState?.freeDeviceState(d.meta.deviceHandle)
+        const c = d.meta.constantBuffers
+        for (const h of [
+          d.upVb,
+          d.upIb,
+          c.vsFloat,
+          c.vsBool,
+          c.vsInt,
+          c.psFloat,
+          c.psBool,
+          c.psInt,
+          d.meta.dummyTextureHandle,
+        ]) {
+          if (h !== 0) {
+            this.recorder.recordDestroyResource(h)
+          }
+        }
+        this.devices.delete(rec.ptr)
         break
       }
       case "IDirect3DTexture9": {
-        const data = asObjectRecord<TextureData>(record).data
-        // Cached level surfaces hold the texture's implicit reference; drop
-        // them when the texture itself is destroyed.
-        for (const surfacePtr of data.surfaces.values()) {
-          this.releaseChildObject(surfacePtr)
+        const d = asObjectRecord<TextureData>(rec).data
+        for (const p of d.surfaces.values()) {
+          this.releaseChild(p)
         }
-        data.surfaces.clear()
-        this.recorder.recordDestroyResource(record.handle)
-        this.sharedState?.clearTextureSurfaces(record.handle)
+        d.surfaces.clear()
+        this.recorder.recordDestroyResource(rec.handle)
+        this.sharedState?.clearTextureSurfaces(rec.handle)
         break
       }
       case "IDirect3DSurface9": {
-        const surface = asObjectRecord<SurfaceData>(record).data
-        if (surface.ownTexture && surface.textureHandle !== 0) {
-          this.recorder.recordDestroyResource(surface.textureHandle)
+        const s = asObjectRecord<SurfaceData>(rec).data
+        if (s.ownTexture && s.textureHandle !== 0) {
+          this.recorder.recordDestroyResource(s.textureHandle)
         }
-        if (surface.shadow !== 0) {
-          this.allocator.free(surface.shadow)
-          surface.shadow = 0
+        if (s.shadow !== 0) {
+          this.allocator.free(s.shadow)
+          s.shadow = 0
         }
         break
       }
-      case "IDirect3DVertexBuffer9": {
-        const data = asObjectRecord<VertexBufferData>(record).data
-        this.recorder.recordDestroyResource(record.handle)
-        this.allocator.free(data.shadow)
+      case "IDirect3DVertexBuffer9":
+      case "IDirect3DIndexBuffer9":
+        this.recorder.recordDestroyResource(rec.handle)
+        this.allocator.free(asObjectRecord<BufferData>(rec).data.shadow)
         break
-      }
-      case "IDirect3DIndexBuffer9": {
-        const data = asObjectRecord<IndexBufferData>(record).data
-        this.recorder.recordDestroyResource(record.handle)
-        this.allocator.free(data.shadow)
-        break
-      }
       case "IDirect3DVertexShader9":
       case "IDirect3DPixelShader9":
-        this.recorder.recordDestroyResource(record.handle)
+        this.recorder.recordDestroyResource(rec.handle)
         break
       default:
         break
     }
   }
 
-  private dispatchResourceCore(
-    record: D3D9ObjectRecord,
-    _slot: number,
-    methodName: string,
-    arg: (index: number) => number,
-    _extra: number
+  private dispatchResource(
+    rec: D3D9ObjectRecord,
+    method: string,
+    arg: (i: number) => number
   ): number | undefined {
-    const data = asObjectRecord<ResourceFields>(record).data
-    switch (methodName) {
-      case "GetDevice": {
-        const out = arg(0)
-        if (out !== 0) {
-          this.memory.setU32(out, data.devicePtr)
-          if (data.devicePtr !== 0) {
-            this.om.addRef(data.devicePtr)
-          }
-        }
-        return S_OK
-      }
-      case "SetPrivateData": {
-        const guidPtr = arg(0)
-        const dataPtr = arg(1)
-        const size = arg(2) >>> 0
-        if (guidPtr === 0 || size > 65_536) {
-          return D3DERR_INVALIDCALL
-        }
-        const key = this.readGuid(guidPtr)
-        const bytes =
-          dataPtr !== 0 && size > 0 ? this.memory.readBytes(dataPtr, size) : new Uint8Array(0)
-        data.privateData.set(key, bytes)
-        return S_OK
-      }
-      case "GetPrivateData": {
-        const guidPtr = arg(0)
-        const dataPtr = arg(1)
-        const sizePtr = arg(2)
-        if (guidPtr === 0 || sizePtr === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        const key = this.readGuid(guidPtr)
-        const stored = data.privateData.get(key)
-        const capacity = this.memory.u32(sizePtr) >>> 0
-        if (!stored) {
-          this.memory.setU32(sizePtr, 0)
-          return D3DERR_NOTAVAILABLE
-        }
-        this.memory.setU32(sizePtr, stored.byteLength)
-        if (dataPtr === 0 || capacity < stored.byteLength) {
-          return D3DERR_MOREDATA
-        }
-        this.memory.writeBytes(dataPtr, stored)
-        return S_OK
-      }
-      case "FreePrivateData": {
-        const guidPtr = arg(0)
-        if (guidPtr !== 0) {
-          data.privateData.delete(this.readGuid(guidPtr))
-        }
-        return S_OK
-      }
-      case "SetPriority": {
-        const previous = data.priority
-        data.priority = arg(0) >>> 0
-        this.syncObjectMetadata(record)
-        return previous
-      }
-      case "GetPriority":
-        return data.priority >>> 0
-      case "PreLoad":
-        return 0
-      case "GetType":
-        return data.resourceType
-      default:
-        return undefined
+    const d = asObjectRecord<ResFields>(rec).data
+    if (method === "GetDevice") {
+      return this.outPtr(arg(0), d.devicePtr)
     }
+    if (method === "GetType") {
+      return d.resourceType
+    }
+    if (method === "GetPrivateData") {
+      return D3DERR_NOTAVAILABLE
+    }
+    if (
+      method === "SetPrivateData" ||
+      method === "FreePrivateData" ||
+      method === "SetPriority" ||
+      method === "GetPriority" ||
+      method === "PreLoad"
+    ) {
+      return S_OK
+    }
+    return undefined
   }
 
-  private readGuid(ptr: number): string {
-    const bytes = this.memory.readBytes(ptr, 16)
-    return [...bytes].map((value) => value.toString(16).padStart(2, "0")).join("")
-  }
-
-  private dispatchDirect3D9(
-    record: D3D9ObjectRecord,
+  private dispatchD3D9(
+    rec: D3D9ObjectRecord,
     slot: number,
-    methodName: string,
-    arg: (index: number) => number
+    method: string,
+    arg: (i: number) => number
   ): number {
-    switch (methodName) {
+    switch (method) {
       case "RegisterSoftwareDevice":
-        this.recordStub("IDirect3D9", slot, methodName, "software rasterizer plugin not used")
-        return S_OK
+        return this.stub(
+          "IDirect3D9",
+          slot,
+          method,
+          "software device unused",
+          S_OK
+        )
       case "GetAdapterCount":
-        return 1
-      case "GetAdapterIdentifier": {
-        const out = arg(2)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        writeAdapterIdentifier(this.memory, out, this.adapterIdentifier)
-        return S_OK
-      }
       case "GetAdapterModeCount":
         return 1
-      case "EnumAdapterModes": {
-        const modeIndex = arg(2)
-        const out = arg(3)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        if (modeIndex !== 0) {
-          return D3DERR_INVALIDCALL
-        }
-        writeDisplayMode(this.memory, out, this.nextAdapterMode)
-        return S_OK
-      }
-      case "GetAdapterDisplayMode": {
-        const out = arg(1)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        writeDisplayMode(this.memory, out, this.nextAdapterMode)
-        return S_OK
-      }
-      case "CheckDeviceType": {
-        const checkType = arg(1)
-        const displayFormat = arg(2)
-        const backBufferFormat = arg(3)
-        if (checkType !== D3DDEVTYPE_HAL && checkType !== D3DDEVTYPE_REF) {
-          return D3DERR_NOTAVAILABLE
-        }
-        if (!formatInfo(displayFormat) || !formatInfo(backBufferFormat)) {
-          return D3DERR_NOTAVAILABLE
-        }
-        return S_OK
-      }
-      case "CheckDeviceFormat": {
-        const checkFormat = arg(5)
-        if (!formatInfo(checkFormat)) {
-          return D3DERR_NOTAVAILABLE
-        }
-        return S_OK
-      }
-      case "CheckDeviceMultiSampleType": {
-        const multiSampleType = arg(4)
-        const qualityPtr = arg(5)
-        if (multiSampleType !== 0) {
-          return D3DERR_NOTAVAILABLE
-        }
-        if (qualityPtr !== 0) {
-          this.memory.setU32(qualityPtr, 1)
-        }
-        return S_OK
-      }
-      case "CheckDepthStencilMatch": {
-        const depthFormat = arg(4)
-        if (!isDepthFormat(depthFormat)) {
-          return D3DERR_NOTAVAILABLE
-        }
-        return S_OK
-      }
-      case "CheckDeviceFormatConversion": {
-        if (!formatInfo(arg(2)) || !formatInfo(arg(3))) {
-          return D3DERR_NOTAVAILABLE
-        }
-        return S_OK
-      }
-      case "GetDeviceCaps": {
-        const out = arg(2)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        writeCaps(this.memory, out)
-        return S_OK
-      }
-      case "CreateDevice": {
-        const adapter = arg(0)
-        const deviceType = arg(1)
-        const focusWindow = arg(2)
-        const behaviorFlags = arg(3)
-        const presentPtr = arg(4)
-        const outDevice = arg(5)
-        if (outDevice === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        if (adapter !== 0) {
-          return D3DERR_NOTAVAILABLE
-        }
-        if (
-          deviceType !== D3DDEVTYPE_HAL &&
-          deviceType !== D3DDEVTYPE_REF &&
-          deviceType !== D3DDEVTYPE_SW
-        ) {
-          return D3DERR_NOTAVAILABLE
-        }
-        const present =
-          presentPtr !== 0
-            ? readPresentParameters(this.memory, presentPtr)
-            : DEFAULT_PRESENT_PARAMETERS
-        const width = Math.max(1, present.backBufferWidth || this.width)
-        const height = Math.max(1, present.backBufferHeight || this.height)
-        const normalizedPresent: D3DPresentParameters = {
-          ...present,
-          backBufferWidth: width,
-          backBufferHeight: height,
-          backBufferFormat: present.backBufferFormat || D3DFMT_A8R8G8B8,
-          backBufferCount: Math.max(1, present.backBufferCount || 1),
-        }
-        const deviceHandle = this.om.allocateGpuHandle()
-        const deviceData = this.createDeviceData(
-          record.ptr,
-          adapter,
-          deviceType,
-          focusWindow,
-          behaviorFlags,
-          normalizedPresent,
-          deviceHandle
+      case "GetAdapterIdentifier":
+        return this.reqPtr(arg(2), () =>
+          writeAdapterIdentifier(this.memory, arg(2), this.adapterIdentifier)
         )
-        const deviceRecord = this.createTrackedObject<DeviceData>("IDirect3DDevice9", deviceData, {
-          handle: deviceHandle,
-        })
-        deviceData.ptr = deviceRecord.ptr
-        this.devices.set(deviceRecord.ptr, deviceData)
-        const swapChainRecord = this.createTrackedObject<SwapChainData>("IDirect3DSwapChain9", {
-          devicePtr: deviceRecord.ptr,
-        })
-        deviceData.swapChainPtr = swapChainRecord.ptr
-        const backBufferRecord = this.createSurfaceObject(
-          deviceData,
-          width,
-          height,
-          normalizedPresent.backBufferFormat,
-          0,
-          D3DPOOL_DEFAULT,
-          0,
-          0,
-          {
-            texturePtr: 0,
-            textureHandle: 0,
-            level: 0,
-            ownTexture: false,
-            isBackBuffer: true,
-            containerPtr: swapChainRecord.ptr,
-          }
+      case "EnumAdapterModes":
+        return arg(2) !== 0
+          ? D3DERR_INVALIDCALL
+          : this.reqPtr(arg(3), () =>
+              writeDisplayMode(this.memory, arg(3), this.adapterMode)
+            )
+      case "GetAdapterDisplayMode":
+        return this.reqPtr(arg(1), () =>
+          writeDisplayMode(this.memory, arg(1), this.adapterMode)
         )
-        deviceData.backBufferPtr = backBufferRecord.ptr
-        this.syncObjectMetadata(deviceRecord)
-        this.memory.setU32(outDevice, deviceRecord.ptr)
-        return S_OK
-      }
+      case "CheckDeviceType":
+        return (arg(1) === 1 || arg(1) === 2) &&
+          formatInfo(arg(2)) &&
+          formatInfo(arg(3))
+          ? S_OK
+          : D3DERR_NOTAVAILABLE
+      case "CheckDeviceFormat":
+        return formatInfo(arg(5)) ? S_OK : D3DERR_NOTAVAILABLE
+      case "CheckDeviceMultiSampleType":
+        return arg(4) !== 0 ? D3DERR_NOTAVAILABLE : this.setU32(arg(5), 1)
+      case "CheckDepthStencilMatch":
+        return isDepthFormat(arg(4)) ? S_OK : D3DERR_NOTAVAILABLE
+      case "CheckDeviceFormatConversion":
+        return formatInfo(arg(2)) && formatInfo(arg(3))
+          ? S_OK
+          : D3DERR_NOTAVAILABLE
+      case "GetDeviceCaps":
+        return this.reqPtr(arg(2), () => writeCaps(this.memory, arg(2)))
+      case "CreateDevice":
+        return this.createDevice(rec, arg)
       default:
-        this.recordStub("IDirect3D9", slot, methodName, "not implemented in D3D9->WebGPU shim v1")
-        return E_NOTIMPL
+        return this.stub("IDirect3D9", slot, method, "not implemented")
     }
   }
 
-  private makeDeviceData(
-    ptr: number,
-    deviceHandle: number,
-    d3d9Ptr: number,
-    adapterOrdinal: number,
-    deviceType: number,
-    focusWindow: number,
-    behaviorFlags: number,
-    present: D3DPresentParameters,
-    constantBuffers: ConstantBufferHandles,
-    constantBufferSizes: ConstantBufferHandles,
-    dummyTextureHandle: number,
-    frameId: number
-  ): DeviceData {
-    return {
-      ptr,
-      deviceHandle,
-      d3d9Ptr,
-      adapterOrdinal,
-      deviceType,
-      focusWindow,
-      behaviorFlags,
+  private createDevice(
+    rec: D3D9ObjectRecord,
+    arg: (i: number) => number
+  ): number {
+    const out = arg(5)
+    if (out === 0) {
+      return D3DERR_INVALIDCALL
+    }
+    if (arg(0) !== 0 || arg(1) < 1 || arg(1) > 3) {
+      return D3DERR_NOTAVAILABLE
+    }
+    const raw =
+      arg(4) !== 0
+        ? readPresentParameters(this.memory, arg(4))
+        : DEFAULT_PRESENT_PARAMETERS
+    const [w, h] = [
+      Math.max(1, raw.backBufferWidth || this.width),
+      Math.max(1, raw.backBufferHeight || this.height),
+    ]
+    const present: D3DPresentParameters = {
+      ...raw,
+      backBufferWidth: w,
+      backBufferHeight: h,
+      backBufferFormat: raw.backBufferFormat || D3DFMT_A8R8G8B8,
+      backBufferCount: Math.max(1, raw.backBufferCount || 1),
+    }
+    const handle = this.om.allocateGpuHandle()
+    const ubo =
+      GPU_BUFFER_USAGE_UNIFORM |
+      GPU_BUFFER_USAGE_COPY_DST |
+      GPU_BUFFER_USAGE_COPY_SRC
+    const szs = [
+      D3D9_MAX_VERTEX_SHADER_CONST * 16,
+      D3D9_MAX_BOOL_CONST * 16,
+      D3D9_MAX_INT_CONST * 16,
+      D3D9_MAX_PIXEL_SHADER_CONST * 16,
+      D3D9_MAX_BOOL_CONST * 16,
+      D3D9_MAX_INT_CONST * 16,
+    ] as const
+    const hs = szs.map((sz) => {
+      const bh = this.om.allocateGpuHandle()
+      this.recorder.recordCreateBuffer(bh, sz, ubo)
+      return bh
+    })
+    const cbs: ConstantBufferHandles = {
+      vsFloat: hs[0] ?? 0,
+      vsBool: hs[1] ?? 0,
+      vsInt: hs[2] ?? 0,
+      psFloat: hs[3] ?? 0,
+      psBool: hs[4] ?? 0,
+      psInt: hs[5] ?? 0,
+    }
+    const sizes: ConstantBufferHandles = {
+      vsFloat: szs[0],
+      vsBool: szs[1],
+      vsInt: szs[2],
+      psFloat: szs[3],
+      psBool: szs[4],
+      psInt: szs[5],
+    }
+    const dummy = this.om.allocateGpuHandle()
+    this.recorder.recordCreateTexture(
+      dummy,
+      1,
+      1,
+      GPU_TEXTURE_FORMAT_RGBA8_UNORM,
+      1
+    )
+    const wp = this.arena.write(new Uint8Array([0xff, 0xff, 0xff, 0xff]))
+    this.recorder.recordWriteTexture(
+      dummy,
+      wp.offset,
+      wp.length,
+      0,
+      0,
+      1,
+      1,
+      GPU_SPACE_ARENA
+    )
+    const dev = this.makeDevice(0, {
+      deviceHandle: handle,
+      d3d9Ptr: rec.ptr,
+      creationParams: [arg(0), arg(1), arg(2), arg(3)],
       present,
       swapChainPtr: 0,
       backBufferPtr: 0,
-      frameId,
-      inScene: false,
+      frameId: 0,
+      constantBuffers: cbs,
+      constantBufferSizes: sizes,
+      dummyTextureHandle: dummy,
+    })
+    if (this.sharedState) {
+      this.sharedState.allocDeviceState(handle)
+      this.publishViewport(dev)
+    }
+    const devRec = this.createTracked("IDirect3DDevice9", dev, { handle })
+    dev.ptr = devRec.ptr
+    this.devices.set(devRec.ptr, dev)
+    const swap = this.createTracked<SwapData>("IDirect3DSwapChain9", {
+      devicePtr: devRec.ptr,
+    })
+    dev.meta.swapChainPtr = swap.ptr
+    dev.meta.backBufferPtr = this.createSurface(dev, {
+      width: w,
+      height: h,
+      format: present.backBufferFormat,
+      isBackBuffer: true,
+      containerPtr: swap.ptr,
+    }).ptr
+    if (present.enableAutoDepthStencil) {
+      const ds = this.createRenderable(
+        dev,
+        w,
+        h,
+        present.autoDepthStencilFormat,
+        D3DUSAGE_DEPTHSTENCIL
+      )
+      if (ds) {
+        dev.depthStencil = ds.ptr
+        this.wShared(dev, D3D9_DS.depth, ds.ptr)
+      }
+    }
+    this.syncMeta(devRec)
+    return this.setU32(out, devRec.ptr)
+  }
+
+  private makeDevice(ptr: number, meta: DeviceMeta): DeviceData {
+    const { backBufferWidth: w, backBufferHeight: h } = meta.present
+    return {
+      ptr,
+      meta,
       renderStates: new Map(),
       samplerStates: new Map(),
-      textureStageStates: new Map(),
       textures: new Array<number>(D3D9_MAX_TEXTURE_STAGES).fill(0),
       streams: new Map(),
-      streamFreqs: new Map(),
       indices: 0,
       indicesBaseVertex: 0,
       vertexShader: 0,
       pixelShader: 0,
       vertexDeclaration: 0,
       fvf: 0,
-      viewport: {
-        ...DEFAULT_VIEWPORT,
-        x: 0,
-        y: 0,
-        width: present.backBufferWidth,
-        height: present.backBufferHeight,
-      },
-      scissorRect: { x1: 0, y1: 0, x2: present.backBufferWidth, y2: present.backBufferHeight },
-      transforms: new Map(),
-      material: DEFAULT_MATERIAL9,
-      lights: new Map(),
-      lightEnabled: new Map(),
-      clipPlanes: new Map(),
+      viewport: { ...DEFAULT_VIEWPORT, width: w, height: h },
+      scissorRect: { x1: 0, y1: 0, x2: w, y2: h },
       renderTargets: new Map(),
       depthStencil: 0,
-      cursorBitmap: 0,
-      cursorHotspotX: 0,
-      cursorHotspotY: 0,
-      cursorX: 0,
-      cursorY: 0,
-      cursorVisible: true,
-      softwareVertexProcessing: false,
-      npatchSegments: 0,
-      gammaRamp: new Uint16Array(768),
-      constantBuffers,
-      constantBufferSizes,
-      shadows: makeDeviceShadows(),
-      dummyTextureHandle,
+      shadows: {
+        vsFloat: new Float32Array(D3D9_MAX_VERTEX_SHADER_CONST * 4),
+        psFloat: new Float32Array(D3D9_MAX_PIXEL_SHADER_CONST * 4),
+        vsBool: new Uint32Array(D3D9_MAX_BOOL_CONST * 4),
+        psBool: new Uint32Array(D3D9_MAX_BOOL_CONST * 4),
+        vsInt: new Int32Array(D3D9_MAX_INT_CONST * 4),
+        psInt: new Int32Array(D3D9_MAX_INT_CONST * 4),
+      },
       samplerCache: new Map(),
       pipelineCache: new Map(),
       bindGroupCache: new Map(),
-      ownedObjects: new Set(),
+      owned: new Set(),
+      upVb: 0,
+      upVbSz: 0,
+      upIb: 0,
+      upIbSz: 0,
     }
   }
 
-  private createDeviceData(
-    d3d9Ptr: number,
-    adapterOrdinal: number,
-    deviceType: number,
-    focusWindow: number,
-    behaviorFlags: number,
-    present: D3DPresentParameters,
-    deviceHandle: number
-  ): DeviceData {
-    const bufferUsage =
-      GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC
-    const vsFloat = this.om.allocateGpuHandle()
-    const vsBool = this.om.allocateGpuHandle()
-    const vsInt = this.om.allocateGpuHandle()
-    const psFloat = this.om.allocateGpuHandle()
-    const psBool = this.om.allocateGpuHandle()
-    const psInt = this.om.allocateGpuHandle()
-    const vsFloatSize = D3D9_MAX_VERTEX_SHADER_CONST * 16
-    const psFloatSize = D3D9_MAX_PIXEL_SHADER_CONST * 16
-    const boolSize = D3D9_MAX_BOOL_CONST * 16
-    const intSize = D3D9_MAX_INT_CONST * 16
-    this.recorder.recordCreateBuffer(vsFloat, vsFloatSize, bufferUsage)
-    this.recorder.recordCreateBuffer(vsBool, boolSize, bufferUsage)
-    this.recorder.recordCreateBuffer(vsInt, intSize, bufferUsage)
-    this.recorder.recordCreateBuffer(psFloat, psFloatSize, bufferUsage)
-    this.recorder.recordCreateBuffer(psBool, boolSize, bufferUsage)
-    this.recorder.recordCreateBuffer(psInt, intSize, bufferUsage)
-    const dummyTextureHandle = this.om.allocateGpuHandle()
-    this.recorder.recordCreateTexture(dummyTextureHandle, 1, 1, GPU_TEXTURE_FORMAT_RGBA8_UNORM, 1)
-    const white = new Uint8Array([0xff, 0xff, 0xff, 0xff])
-    const whitePayload = this.arena.write(white)
-    this.recorder.recordWriteTexture(
-      dummyTextureHandle,
-      whitePayload.offset,
-      whitePayload.length,
-      0,
-      0,
-      1,
-      1,
-      GPU_SPACE_ARENA
-    )
-    const constantBuffers: ConstantBufferHandles = {
-      vsFloat,
-      vsBool,
-      vsInt,
-      psFloat,
-      psBool,
-      psInt,
-    }
-    const constantBufferSizes: ConstantBufferHandles = {
-      vsFloat: vsFloatSize,
-      vsBool: boolSize,
-      vsInt: intSize,
-      psFloat: psFloatSize,
-      psBool: boolSize,
-      psInt: intSize,
-    }
-    return this.makeDeviceData(
-      0,
-      deviceHandle,
-      d3d9Ptr,
-      adapterOrdinal,
-      deviceType,
-      focusWindow,
-      behaviorFlags,
-      present,
-      constantBuffers,
-      constantBufferSizes,
-      dummyTextureHandle,
-      0
-    )
-  }
-
-  private logSharedStateError(key: string, error: unknown): void {
-    const message = error instanceof Error ? error.message : String(error)
-    this.logOnce(`shared-state:${key}`, `D3D9 shared state: ${message}`)
-  }
-
-  private createTrackedObject<T>(
-    interfaceName: D3D9InterfaceName,
+  private createTracked<T>(
+    iface: D3D9InterfaceName,
     data: T,
-    options?: D3D9CreateObjectOptions
+    opts?: D3D9CreateObjectOptions
   ): D3D9ObjectRecord<T> {
-    const record = this.om.createObject<T>(interfaceName, data, options)
-    this.syncObjectMetadata(record)
-    return record
+    const rec = this.om.createObject<T>(iface, data, opts)
+    this.syncMeta(rec)
+    return rec
   }
 
-  private fillResourceMetadata(patch: D3D9HandleMetadataPatch, data: ResourceFields): void {
-    patch.devicePtr = data.devicePtr
-    patch.deviceHandle = this.devices.get(data.devicePtr)?.deviceHandle ?? 0
-    patch.resourceType = data.resourceType
-    patch.priority = data.priority
+  private withShared(d: DeviceData, fn: (v: Int32Array) => void): void {
+    if (this.sharedState && d.meta.deviceHandle !== 0) {
+      this.sharedState.withDeviceState(d.meta.deviceHandle, fn)
+    }
   }
 
-  /**
-   * Mirrors the object's current creation/resource metadata into the shared
-   * handle table. Called on creation and on mutations visible to other
-   * Workers (locks, shader registration, texture levels, query counters).
-   */
-  private syncObjectMetadata(record: D3D9ObjectRecord): void {
+  private wShared(d: DeviceData, off: number, val: number): void {
+    this.withShared(d, (v) => {
+      v[off] = val | 0
+    })
+  }
+
+  private publishViewport(d: DeviceData, view?: Int32Array): void {
+    function write(v: Int32Array): void {
+      const { viewport: vp, scissorRect: sc } = d
+      v.set(
+        [
+          f32Bits(vp.x),
+          f32Bits(vp.y),
+          f32Bits(vp.width),
+          f32Bits(vp.height),
+          f32Bits(vp.minZ),
+          f32Bits(vp.maxZ),
+        ],
+        D3D9_DS.viewport
+      )
+      v.set([sc.x1, sc.y1, sc.x2, sc.y2], D3D9_DS.scissor)
+    }
+    if (view) {
+      write(view)
+    } else {
+      this.withShared(d, write)
+    }
+  }
+
+  private setIndexed(
+    d: DeviceData,
+    valOff: number,
+    maskOff: number,
+    idx: number,
+    val: number
+  ): void {
+    this.withShared(d, (v) => {
+      v[valOff + idx] = val | 0
+      const mw = maskOff + (idx >>> 5)
+      v[mw] = (v[mw] ?? 0) | (1 << (idx & 31))
+    })
+  }
+
+  private hydrateDevice(d: DeviceData): void {
+    this.withShared(d, (v) => {
+      d.renderStates = new Map()
+      for (let i = 0; i < 256; i += 1) {
+        if ((v[D3D9_DS.renderMask + (i >>> 5)] ?? 0) & (1 << (i & 31))) {
+          d.renderStates.set(i, v[D3D9_DS.renderStates + i] >>> 0)
+        }
+      }
+      d.samplerStates = new Map()
+      for (let st = 0; st < 16; st += 1) {
+        let m: Map<number, number> | null = null
+        for (let t = 0; t < 16; t += 1) {
+          const i = st * 16 + t
+          if ((v[D3D9_DS.samplerMask + (i >>> 5)] ?? 0) & (1 << (i & 31))) {
+            m ??= new Map()
+            m.set(t, v[D3D9_DS.samplers + i] >>> 0)
+          }
+        }
+        if (m) {
+          d.samplerStates.set(st, m)
+        }
+      }
+      for (let s = 0; s < D3D9_MAX_TEXTURE_STAGES; s += 1) {
+        d.textures[s] = v[D3D9_DS.textures + s] >>> 0
+      }
+      d.streams = new Map()
+      for (let s = 0; s < 16; s += 1) {
+        const b = D3D9_DS.streams + s * 4
+        if (v[b] >>> 0 !== 0) {
+          d.streams.set(s, {
+            vbPtr: v[b] >>> 0,
+            offset: v[b + 1] >>> 0,
+            stride: v[b + 2] >>> 0,
+          })
+        }
+      }
+      d.indices = v[D3D9_DS.indices] >>> 0
+      d.indicesBaseVertex = v[D3D9_DS.baseVertex] >>> 0
+      d.vertexShader = v[D3D9_DS.vs] >>> 0
+      d.pixelShader = v[D3D9_DS.ps] >>> 0
+      d.vertexDeclaration = v[D3D9_DS.decl] >>> 0
+      d.fvf = v[D3D9_DS.fvf] >>> 0
+      const vp = D3D9_DS.viewport
+      d.viewport = {
+        x: bitsF32(v[vp] >>> 0),
+        y: bitsF32(v[vp + 1] >>> 0),
+        width: bitsF32(v[vp + 2] >>> 0),
+        height: bitsF32(v[vp + 3] >>> 0),
+        minZ: bitsF32(v[vp + 4] >>> 0),
+        maxZ: bitsF32(v[vp + 5] >>> 0),
+      }
+      const sc = D3D9_DS.scissor
+      d.scissorRect = {
+        x1: v[sc] | 0,
+        y1: v[sc + 1] | 0,
+        x2: v[sc + 2] | 0,
+        y2: v[sc + 3] | 0,
+      }
+      d.renderTargets.clear()
+      for (let i = 0; i < 4; i += 1) {
+        if (v[D3D9_DS.rt + i] >>> 0 !== 0) {
+          d.renderTargets.set(i, v[D3D9_DS.rt + i] >>> 0)
+        }
+      }
+      d.depthStencil = v[D3D9_DS.depth] >>> 0
+      const sh = d.shadows
+      for (const [buf, off, len] of [
+        [sh.vsFloat.buffer, D3D9_DS.vsFloat, 1024],
+        [sh.psFloat.buffer, D3D9_DS.psFloat, 896],
+        [sh.vsBool.buffer, D3D9_DS.vsBool, 64],
+        [sh.psBool.buffer, D3D9_DS.psBool, 64],
+        [sh.vsInt.buffer, D3D9_DS.vsInt, 64],
+        [sh.psInt.buffer, D3D9_DS.psInt, 64],
+      ] as const) {
+        new Int32Array(buf).set(v.subarray(off, off + len))
+      }
+    })
+  }
+
+  private syncMeta(rec: D3D9ObjectRecord): void {
     const shared = this.sharedState
-    if (!shared) {
+    if (!shared || !shared.readHandle(rec.handle)) {
       return
     }
-    const existing = shared.readHandle(record.handle)
-    if (!existing) {
-      return
-    }
-    const patch: D3D9HandleMetadataPatch = {
-      gpuHandle: record.handle,
-      wasmPtr: record.ptr,
-    }
-    switch (record.interfaceName) {
-      case "IDirect3D9": {
-        const data = asObjectRecord<{ adapter: number }>(record).data
-        patch.adapter = data.adapter | 0
-        patch.d3d9Ptr = record.ptr
+    let payload: SharedPayload = {}
+    switch (rec.interfaceName) {
+      case "IDirect3DDevice9":
+        payload = { device: asObjectRecord<DeviceData>(rec).data.meta }
         break
-      }
-      case "IDirect3DDevice9": {
-        const data = asObjectRecord<DeviceData>(record).data
-        patch.deviceHandle = data.deviceHandle
-        patch.d3d9Ptr = data.d3d9Ptr
-        patch.adapterOrdinal = data.adapterOrdinal
-        patch.deviceType = data.deviceType
-        patch.focusWindow = data.focusWindow
-        patch.behaviorFlags = data.behaviorFlags
-        patch.swapChainPtr = data.swapChainPtr
-        patch.backBufferPtr = data.backBufferPtr
-        patch.frameId = data.frameId
-        patch.vsFloatHandle = data.constantBuffers.vsFloat
-        patch.vsBoolHandle = data.constantBuffers.vsBool
-        patch.vsIntHandle = data.constantBuffers.vsInt
-        patch.psFloatHandle = data.constantBuffers.psFloat
-        patch.psBoolHandle = data.constantBuffers.psBool
-        patch.psIntHandle = data.constantBuffers.psInt
-        patch.dummyTextureHandle = data.dummyTextureHandle
-        patch.vsFloatSize = data.constantBufferSizes.vsFloat
-        patch.psFloatSize = data.constantBufferSizes.psFloat
-        patch.boolSize = data.constantBufferSizes.vsBool
-        patch.intSize = data.constantBufferSizes.vsInt
-        patch.presentWidth = data.present.backBufferWidth
-        patch.presentHeight = data.present.backBufferHeight
-        patch.presentFormat = data.present.backBufferFormat
-        patch.presentCount = data.present.backBufferCount
-        patch.presentSwapEffect = data.present.swapEffect
-        patch.presentWindowed = data.present.windowed
-        patch.presentMultiSampleType = data.present.multiSampleType
-        patch.presentMultiSampleQuality = data.present.multiSampleQuality
-        patch.presentHDeviceWindow = data.present.hDeviceWindow
-        patch.presentEnableAutoDepthStencil = data.present.enableAutoDepthStencil
-        patch.presentAutoDepthStencilFormat = data.present.autoDepthStencilFormat
-        patch.presentFlags = data.present.flags
-        patch.presentFullScreenRefreshRateInHz = data.present.fullScreenRefreshRateInHz
-        patch.presentPresentationInterval = data.present.presentationInterval
+      case "IDirect3DSwapChain9":
+        payload = { devicePtr: asObjectRecord<SwapData>(rec).data.devicePtr }
         break
-      }
-      case "IDirect3DSwapChain9": {
-        const data = asObjectRecord<SwapChainData>(record).data
-        patch.devicePtr = data.devicePtr
+      case "IDirect3DSurface9":
+        payload = { surface: asObjectRecord<SurfaceData>(rec).data }
         break
-      }
-      case "IDirect3DSurface9": {
-        const data = asObjectRecord<SurfaceData>(record).data
-        this.fillResourceMetadata(patch, data)
-        patch.width = data.width
-        patch.height = data.height
-        patch.format = data.format
-        patch.usage = data.usage
-        patch.pool = data.pool
-        patch.multiSampleType = data.multiSampleType
-        patch.multiSampleQuality = data.multiSampleQuality
-        patch.texturePtr = data.texturePtr
-        patch.textureHandle = data.textureHandle
-        patch.level = data.level
-        patch.ownTexture = data.ownTexture ? 1 : 0
-        patch.isBackBuffer = data.isBackBuffer ? 1 : 0
-        patch.containerPtr = data.containerPtr
-        patch.shadow = data.shadow
-        patch.shadowSize = data.shadowSize
-        patch.lockActive = data.lock ? 1 : 0
-        patch.lockOffset = 0
-        patch.lockSize = 0
-        patch.lockX = data.lock?.x ?? 0
-        patch.lockY = data.lock?.y ?? 0
-        patch.lockWidth = data.lock?.width ?? 0
-        patch.lockHeight = data.lock?.height ?? 0
-        patch.lockPitch = data.lock?.pitch ?? 0
-        patch.lockFlags = data.lock?.flags ?? 0
-        break
-      }
       case "IDirect3DTexture9": {
-        const data = asObjectRecord<TextureData>(record).data
-        this.fillResourceMetadata(patch, data)
-        patch.width = data.width
-        patch.height = data.height
-        patch.levels = data.levels
-        patch.format = data.format
-        patch.usage = data.usage
-        patch.pool = data.pool
-        patch.lod = data.lod
-        patch.autoGenFilterType = data.autoGenFilterType
-        for (const [level, surfacePtr] of data.surfaces) {
+        const { surfaces, ...rest } = asObjectRecord<TextureData>(rec).data
+        payload = { texture: rest }
+        for (const [lvl, sp] of surfaces) {
           try {
-            shared.registerTextureSurface(record.handle, level, surfacePtr)
-          } catch (error) {
-            this.logSharedStateError(`surface-map:${record.handle}`, error)
+            shared.registerTextureSurface(rec.handle, lvl, sp)
+          } catch {
+            // ignore
           }
         }
         break
       }
-      case "IDirect3DCubeTexture9":
-      case "IDirect3DVolumeTexture9": {
-        const data = asObjectRecord<ResourceFields>(record).data
-        this.fillResourceMetadata(patch, data)
+      case "IDirect3DVertexBuffer9":
+      case "IDirect3DIndexBuffer9":
+        payload = { buffer: asObjectRecord<BufferData>(rec).data }
         break
-      }
-      case "IDirect3DVertexBuffer9": {
-        const data = asObjectRecord<VertexBufferData>(record).data
-        this.fillResourceMetadata(patch, data)
-        patch.size = data.size
-        patch.usage = data.usage
-        patch.pool = data.pool
-        patch.fvf = data.fvf
-        patch.shadow = data.shadow
-        patch.lockActive = data.lock ? 1 : 0
-        patch.lockOffset = data.lock?.offset ?? 0
-        patch.lockSize = data.lock?.size ?? 0
-        break
-      }
-      case "IDirect3DIndexBuffer9": {
-        const data = asObjectRecord<IndexBufferData>(record).data
-        this.fillResourceMetadata(patch, data)
-        patch.size = data.size
-        patch.usage = data.usage
-        patch.pool = data.pool
-        patch.format = data.format
-        patch.indexFormat = data.indexFormat === "uint32" ? 2 : 1
-        patch.bytesPerIndex = data.bytesPerIndex
-        patch.shadow = data.shadow
-        patch.lockActive = data.lock ? 1 : 0
-        patch.lockOffset = data.lock?.offset ?? 0
-        patch.lockSize = data.lock?.size ?? 0
-        break
-      }
       case "IDirect3DVertexShader9":
       case "IDirect3DPixelShader9": {
-        const data = asObjectRecord<ShaderData>(record).data
-        this.fillResourceMetadata(patch, data)
-        patch.shaderStage = data.stage === "vertex" ? 1 : 2
-        patch.moduleRecorded = data.moduleRecorded ? 1 : 0
-        let keyPtr = existing.keyPtr
-        let keyLen = existing.keyLen
-        let bytecodePtr = existing.bytecodePtr
-        let bytecodeLen = existing.bytecodeLen
-        let sourcePtr = existing.sourcePtr
-        let sourceLen = existing.sourceLen
-        let sourceRegistered = existing.shaderSourceRegistered
-        if (data.source) {
+        const s = asObjectRecord<ShaderData>(rec).data
+        if (s.source) {
           try {
-            const registration = shared.registerShaderSource(data.stage, data.key, data.source)
-            keyPtr = registration.keyPtr
-            keyLen = registration.keyLen
-            sourcePtr = registration.sourcePtr
-            sourceLen = registration.sourceLen
-            sourceRegistered = 1
-          } catch (error) {
-            this.logSharedStateError(`shader-registry:${record.handle}`, error)
-          }
-          if (sourcePtr === 0) {
-            try {
-              const sourceBytes = new TextEncoder().encode(JSON.stringify(data.source))
-              const sourceAllocation = shared.allocSharedBytes(sourceBytes)
-              sourcePtr = sourceAllocation.offset
-              sourceLen = sourceAllocation.length
-            } catch (error) {
-              this.logSharedStateError(`shader-source:${record.handle}`, error)
-            }
+            shared.registerShaderSource(s.stage, s.key, s.source)
+          } catch {
+            // ignore
           }
         }
-        if (keyPtr === 0 && data.key.length > 0) {
-          try {
-            const keyAllocation = shared.writeSharedString(data.key)
-            keyPtr = keyAllocation.offset
-            keyLen = keyAllocation.length
-          } catch (error) {
-            this.logSharedStateError(`shader-key:${record.handle}`, error)
-          }
+        payload = {
+          devicePtr: s.devicePtr,
+          resourceType: s.resourceType,
+          shader: {
+            stage: s.stage,
+            key: s.key,
+            bytecode: [...s.bytecode],
+            moduleRecorded: s.moduleRecorded,
+            source: s.source,
+          },
         }
-        if (
-          data.bytecode.byteLength > 0 &&
-          (bytecodePtr === 0 || bytecodeLen !== data.bytecode.byteLength)
-        ) {
-          try {
-            const bytecodeAllocation = shared.allocSharedBytes(data.bytecode)
-            bytecodePtr = bytecodeAllocation.offset
-            bytecodeLen = bytecodeAllocation.length
-          } catch (error) {
-            this.logSharedStateError(`shader-bytecode:${record.handle}`, error)
-          }
-        }
-        patch.keyPtr = keyPtr
-        patch.keyLen = keyLen
-        patch.bytecodePtr = bytecodePtr
-        patch.bytecodeLen = bytecodeLen
-        patch.sourcePtr = sourcePtr
-        patch.sourceLen = sourceLen
-        patch.shaderSourceRegistered = sourceRegistered
         break
       }
       case "IDirect3DVertexDeclaration9": {
-        const data = asObjectRecord<VertexDeclarationData>(record).data
-        this.fillResourceMetadata(patch, data)
-        let elementPtr = existing.vertexElementPtr
-        let elementCount = existing.vertexElementCount
-        if (
-          data.elements.length > 0 &&
-          (elementPtr === 0 || elementCount !== data.elements.length)
-        ) {
-          try {
-            const bytes = encodeVertexElements(data.elements)
-            const allocation = shared.allocSharedBytes(bytes)
-            elementPtr = allocation.offset
-            elementCount = data.elements.length
-          } catch (error) {
-            this.logSharedStateError(`vertex-elements:${record.handle}`, error)
-          }
-        } else if (data.elements.length === 0) {
-          elementPtr = 0
-          elementCount = 0
+        const d = asObjectRecord<VDeclData>(rec).data
+        payload = {
+          devicePtr: d.devicePtr,
+          resourceType: d.resourceType,
+          decl: d.elements,
         }
-        patch.vertexElementPtr = elementPtr
-        patch.vertexElementCount = elementCount
         break
       }
-      case "IDirect3DQuery9": {
-        const data = asObjectRecord<QueryData>(record).data
-        this.fillResourceMetadata(patch, data)
-        patch.queryType = data.queryType
-        patch.queryIssueCount = data.issueCount
-        patch.queryBeginCount = data.beginCount
+      case "IDirect3DQuery9":
+        payload = { query: asObjectRecord<QueryData>(rec).data }
         break
-      }
-      case "IDirect3DStateBlock9": {
-        const data = asObjectRecord<ResourceFields>(record).data
-        this.fillResourceMetadata(patch, data)
-        break
-      }
       default:
         break
     }
-    shared.updateHandle(record.handle, patch)
+    shared.updateHandle(rec.handle, {
+      gpuHandle: rec.handle,
+      wasmPtr: rec.ptr,
+      payload: JSON.stringify(payload),
+    })
   }
 
   private adoptObject(
-    interfaceName: D3D9InterfaceName,
-    metadata: D3D9HandleMetadata,
+    iface: D3D9InterfaceName,
+    m: D3D9HandleMetadata,
     ptr: number
   ): object | undefined {
-    const shared = this.sharedState
-    if (!shared) {
+    const p = parsePayload(m.payload)
+    if (!p) {
       return undefined
     }
-    const makeResourceFields = (): ResourceFields => {
-      const fields = resourceFields(metadata.devicePtr, metadata.resourceType)
-      fields.priority = metadata.priority | 0
-      return fields
-    }
-    switch (interfaceName) {
+    switch (iface) {
       case "IDirect3D9":
-        return { adapter: metadata.adapter | 0 }
+        return {}
       case "IDirect3DDevice9": {
-        const present: D3DPresentParameters = {
-          backBufferWidth: metadata.presentWidth || this.width,
-          backBufferHeight: metadata.presentHeight || this.height,
-          backBufferFormat: metadata.presentFormat || D3DFMT_A8R8G8B8,
-          backBufferCount: Math.max(1, metadata.presentCount || 1),
-          multiSampleType: metadata.presentMultiSampleType,
-          multiSampleQuality: metadata.presentMultiSampleQuality,
-          swapEffect: metadata.presentSwapEffect,
-          hDeviceWindow: metadata.presentHDeviceWindow,
-          windowed: metadata.presentWindowed,
-          enableAutoDepthStencil: metadata.presentEnableAutoDepthStencil,
-          autoDepthStencilFormat: metadata.presentAutoDepthStencilFormat,
-          flags: metadata.presentFlags,
-          fullScreenRefreshRateInHz: metadata.presentFullScreenRefreshRateInHz,
-          presentationInterval: metadata.presentPresentationInterval,
+        if (!p.device) {
+          return undefined
         }
-        const constantBuffers: ConstantBufferHandles = {
-          vsFloat: metadata.vsFloatHandle,
-          vsBool: metadata.vsBoolHandle,
-          vsInt: metadata.vsIntHandle,
-          psFloat: metadata.psFloatHandle,
-          psBool: metadata.psBoolHandle,
-          psInt: metadata.psIntHandle,
-        }
-        const constantBufferSizes: ConstantBufferHandles = {
-          vsFloat: metadata.vsFloatSize,
-          vsBool: metadata.boolSize,
-          vsInt: metadata.intSize,
-          psFloat: metadata.psFloatSize,
-          psBool: metadata.boolSize,
-          psInt: metadata.intSize,
-        }
-        const device = this.makeDeviceData(
-          ptr,
-          metadata.gpuHandle,
-          metadata.d3d9Ptr,
-          metadata.adapterOrdinal,
-          metadata.deviceType,
-          metadata.focusWindow,
-          metadata.behaviorFlags,
-          present,
-          constantBuffers,
-          constantBufferSizes,
-          metadata.dummyTextureHandle,
-          metadata.frameId
-        )
-        device.swapChainPtr = metadata.swapChainPtr
-        device.backBufferPtr = metadata.backBufferPtr
-        this.devices.set(ptr, device)
-        return device
+        const dev = this.makeDevice(ptr, p.device)
+        this.devices.set(ptr, dev)
+        return dev
       }
       case "IDirect3DSwapChain9":
-        return { devicePtr: metadata.devicePtr } satisfies SwapChainData
-      case "IDirect3DSurface9": {
-        const lock = metadata.lockActive
-          ? {
-              x: metadata.lockX,
-              y: metadata.lockY,
-              width: metadata.lockWidth,
-              height: metadata.lockHeight,
-              pitch: metadata.lockPitch,
-              flags: metadata.lockFlags,
-            }
-          : null
-        const surface: SurfaceData = {
-          ...makeResourceFields(),
-          width: metadata.width || 1,
-          height: metadata.height || 1,
-          format: metadata.format,
-          usage: metadata.usage,
-          pool: metadata.pool,
-          multiSampleType: metadata.multiSampleType,
-          multiSampleQuality: metadata.multiSampleQuality,
-          texturePtr: metadata.texturePtr,
-          textureHandle: metadata.textureHandle,
-          level: metadata.level,
-          ownTexture: metadata.ownTexture !== 0,
-          isBackBuffer: metadata.isBackBuffer !== 0,
-          containerPtr: metadata.containerPtr,
-          shadow: metadata.shadow,
-          shadowSize:
-            metadata.shadowSize ||
-            surfaceByteSize(metadata.format, metadata.width || 1, metadata.height || 1),
-          lock,
-        }
-        return surface
-      }
-      case "IDirect3DTexture9": {
-        const levels = Math.max(1, metadata.levels || 1)
-        const texture: TextureData = {
-          ...makeResourceFields(),
-          width: metadata.width || 1,
-          height: metadata.height || 1,
-          levels,
-          format: metadata.format,
-          usage: metadata.usage,
-          pool: metadata.pool,
-          surfaces: new Map(),
-          lod: metadata.lod || levels,
-          autoGenFilterType: metadata.autoGenFilterType || 2,
-        }
-        return texture
-      }
-      case "IDirect3DCubeTexture9":
-      case "IDirect3DVolumeTexture9":
-        return makeResourceFields()
-      case "IDirect3DVertexBuffer9": {
-        const buffer: VertexBufferData = {
-          ...makeResourceFields(),
-          size: metadata.size,
-          usage: metadata.usage,
-          pool: metadata.pool,
-          fvf: metadata.fvf,
-          shadow: metadata.shadow,
-          lock: metadata.lockActive
-            ? { offset: metadata.lockOffset, size: metadata.lockSize }
-            : null,
-        }
-        return buffer
-      }
-      case "IDirect3DIndexBuffer9": {
-        const bytesPerIndex = metadata.bytesPerIndex || (metadata.indexFormat === 2 ? 4 : 2)
-        const buffer: IndexBufferData = {
-          ...makeResourceFields(),
-          size: metadata.size,
-          usage: metadata.usage,
-          pool: metadata.pool,
-          format: metadata.format,
-          indexFormat: metadata.indexFormat === 2 || bytesPerIndex === 4 ? "uint32" : "uint16",
-          bytesPerIndex,
-          shadow: metadata.shadow,
-          lock: metadata.lockActive
-            ? { offset: metadata.lockOffset, size: metadata.lockSize }
-            : null,
-        }
-        return buffer
-      }
+        return { devicePtr: p.devicePtr ?? 0 } satisfies SwapData
+      case "IDirect3DSurface9":
+        return p.surface
+      case "IDirect3DTexture9":
+        return p.texture
+          ? ({ ...p.texture, surfaces: new Map() } satisfies TextureData)
+          : undefined
+      case "IDirect3DVertexBuffer9":
+      case "IDirect3DIndexBuffer9":
+        return p.buffer
       case "IDirect3DVertexShader9":
       case "IDirect3DPixelShader9": {
-        const stage: "vertex" | "pixel" =
-          metadata.shaderStage === 2
-            ? "pixel"
-            : metadata.shaderStage === 1
-              ? "vertex"
-              : interfaceName === "IDirect3DPixelShader9"
-                ? "pixel"
-                : "vertex"
-        let bytecode: Uint8Array = new Uint8Array(0)
-        if (metadata.bytecodeLen > 0) {
-          try {
-            bytecode = shared.readSharedBytes(metadata.bytecodePtr, metadata.bytecodeLen)
-          } catch {
-            bytecode = new Uint8Array(0)
-          }
+        const sh = p.shader
+        if (!sh) {
+          return undefined
         }
-        let key = ""
-        if (metadata.keyLen > 0) {
-          try {
-            key = shared.readSharedString(metadata.keyPtr, metadata.keyLen)
-          } catch {
-            key = ""
-          }
+        const bytecode = new Uint8Array(sh.bytecode)
+        let source = sh.source ?? null
+        if (source && sh.key) {
+          this.regLocalShader(sh.stage, sh.key, source)
+        } else if (sh.key) {
+          source = this.resolveShader(sh.stage, sh.key, bytecode)
         }
-        if (!key && bytecode.byteLength > 0) {
-          key = shaderKeyOf(bytecode)
-        }
-        let source: D3D9ShaderStageSource | null = null
-        if (metadata.sourceLen > 0) {
-          try {
-            source = shared.readShaderSource(metadata.sourcePtr, metadata.sourceLen)
-          } catch {
-            source = null
-          }
-        }
-        if (source && key) {
-          this.registerLocalShaderSource(stage, key, source)
-        } else if (key) {
-          source = this.resolveShaderSource(stage, key, bytecode)
-        }
-        const shader: ShaderData = {
-          ...makeResourceFields(),
-          stage,
-          key,
+        return {
+          devicePtr: p.devicePtr ?? 0,
+          resourceType: p.resourceType ?? 0,
+          stage: sh.stage,
+          key: sh.key,
           bytecode,
           source,
-          moduleRecorded: metadata.moduleRecorded !== 0,
-        }
-        return shader
+          moduleRecorded: sh.moduleRecorded,
+        } satisfies ShaderData
       }
-      case "IDirect3DVertexDeclaration9": {
-        let elements: Array<D3DVertexElement9> = []
-        if (metadata.vertexElementCount > 0 && metadata.vertexElementPtr > 0) {
-          try {
-            const bytes = shared.readSharedBytes(
-              metadata.vertexElementPtr,
-              metadata.vertexElementCount * 8
-            )
-            elements = decodeVertexElements(bytes)
-          } catch {
-            elements = []
-          }
-        }
-        const declaration: VertexDeclarationData = {
-          ...makeResourceFields(),
-          elements,
-        }
-        return declaration
-      }
-      case "IDirect3DQuery9": {
-        const query: QueryData = {
-          ...makeResourceFields(),
-          queryType: metadata.queryType,
-          issueCount: metadata.queryIssueCount,
-          beginCount: metadata.queryBeginCount,
-        }
-        return query
-      }
-      case "IDirect3DStateBlock9":
-        return makeResourceFields()
+      case "IDirect3DVertexDeclaration9":
+        return {
+          devicePtr: p.devicePtr ?? 0,
+          resourceType: p.resourceType ?? 0,
+          elements: p.decl ?? [],
+        } satisfies VDeclData
+      case "IDirect3DQuery9":
+        return p.query
       default:
-        return undefined
+        return {
+          devicePtr: p.devicePtr ?? 0,
+          resourceType: p.resourceType ?? 0,
+        } satisfies ResFields
     }
   }
 
-  private recordDevicePresent(device: DeviceData, deviceHandle: number): void {
+  private recordPresent(d: DeviceData): void {
     if (this.sharedState) {
-      const frameId = this.sharedState.nextFrameId()
-      device.frameId = frameId
-      this.sharedState.recordFramePresented(frameId)
-      if (deviceHandle !== 0) {
-        this.om.updateSharedMetadata(deviceHandle, { frameId })
+      const id = this.sharedState.nextFrameId()
+      d.meta.frameId = id
+      this.sharedState.recordFramePresented(id)
+      const devRec = this.om.lookupByHandle(d.meta.deviceHandle)
+      if (devRec) {
+        this.syncMeta(devRec)
       }
-      this.recorder.recordPresent(frameId)
+      this.recorder.recordPresent(id)
       return
     }
-    device.frameId = (device.frameId + 1) >>> 0
-    this.recorder.recordPresent(device.frameId)
+    d.meta.frameId = (d.meta.frameId + 1) >>> 0
+    this.recorder.recordPresent(d.meta.frameId)
   }
 
-  private resetDeviceState(device: DeviceData): void {
-    device.renderStates.clear()
-    device.samplerStates.clear()
-    device.textureStageStates.clear()
-    device.textures.fill(0)
-    device.streams.clear()
-    device.streamFreqs.clear()
-    device.indices = 0
-    device.indicesBaseVertex = 0
-    device.vertexShader = 0
-    device.pixelShader = 0
-    device.vertexDeclaration = 0
-    device.fvf = 0
-    device.viewport = {
-      x: 0,
-      y: 0,
-      width: device.present.backBufferWidth,
-      height: device.present.backBufferHeight,
-      minZ: 0,
-      maxZ: 1,
+  private deviceOf(rec: D3D9ObjectRecord): DeviceData {
+    const ptr = asObjectRecord<ResFields>(rec).data.devicePtr
+    let d = this.devices.get(ptr)
+    if (!d && this.sharedState && ptr !== 0) {
+      this.om.lookup(ptr)
+      d = this.devices.get(ptr)
     }
-    device.scissorRect = {
-      x1: 0,
-      y1: 0,
-      x2: device.present.backBufferWidth,
-      y2: device.present.backBufferHeight,
+    if (!d) {
+      throw new Error(`object 0x${rec.ptr.toString(16)} has no live device`)
     }
-    device.transforms.clear()
-    device.material = DEFAULT_MATERIAL9
-    device.lights.clear()
-    device.lightEnabled.clear()
-    device.clipPlanes.clear()
-    device.renderTargets.clear()
-    device.depthStencil = 0
-    device.inScene = false
-    device.shadows.vsFloat.fill(0)
-    device.shadows.psFloat.fill(0)
-    device.shadows.vsBool.fill(0)
-    device.shadows.psBool.fill(0)
-    device.shadows.vsInt.fill(0)
-    device.shadows.psInt.fill(0)
+    return d
   }
 
-  private deviceOf(record: D3D9ObjectRecord): DeviceData {
-    const fields = asObjectRecord<ResourceFields>(record).data
-    let device = this.devices.get(fields.devicePtr)
-    if (!device && this.sharedState && fields.devicePtr !== 0) {
-      this.om.lookup(fields.devicePtr)
-      device = this.devices.get(fields.devicePtr)
-    }
-    if (!device) {
-      throw new Error(`object 0x${record.ptr.toString(16)} has no live device`)
-    }
-    return device
+  private targetRef(ptr: number, skipBB: boolean) {
+    const s = ptr !== 0 ? this.om.lookup<SurfaceData>(ptr)?.data : undefined
+    return s && (!skipBB || !s.isBackBuffer) && s.textureHandle !== 0
+      ? { handle: s.textureHandle, level: s.level, format: s.format }
+      : null
   }
 
-  private createSurfaceObject(
-    device: DeviceData,
+  private createRenderable(
+    d: DeviceData,
     width: number,
     height: number,
     format: number,
-    usage: number,
-    pool: number,
-    multiSampleType: number,
-    multiSampleQuality: number,
-    options: {
-      readonly texturePtr: number
-      readonly textureHandle: number
-      readonly level: number
-      readonly ownTexture: boolean
-      readonly isBackBuffer: boolean
-      readonly containerPtr: number
+    usage: number
+  ): D3D9ObjectRecord<SurfaceData> | null {
+    const code = gpuFormatCode(format)
+    if (code === null) {
+      return null
     }
-  ): D3D9ObjectRecord<SurfaceData> {
-    const data: SurfaceData = {
-      ...resourceFields(device.ptr, D3DRTYPE_SURFACE),
+    const textureHandle = this.om.allocateGpuHandle()
+    this.recorder.recordCreateTexture(textureHandle, width, height, code, 1)
+    return this.createSurface(d, {
       width,
       height,
       format,
       usage,
-      pool,
-      multiSampleType,
-      multiSampleQuality,
-      texturePtr: options.texturePtr,
-      textureHandle: options.textureHandle,
-      level: options.level,
-      ownTexture: options.ownTexture,
-      isBackBuffer: options.isBackBuffer,
-      containerPtr: options.containerPtr,
-      shadow: 0,
-      shadowSize: surfaceByteSize(format, width, height),
-      lock: null,
+      textureHandle,
+      ownTexture: true,
+    })
+  }
+
+  private createSurface(
+    d: DeviceData,
+    init: {
+      width: number
+      height: number
+      format: number
+      usage?: number
+      pool?: number
+      textureHandle?: number
+      level?: number
+      ownTexture?: boolean
+      isBackBuffer?: boolean
+      containerPtr?: number
     }
-    const record = this.createTrackedObject<SurfaceData>("IDirect3DSurface9", data)
-    device.ownedObjects.add(record.ptr)
-    return record
+  ): D3D9ObjectRecord<SurfaceData> {
+    const rec = this.createTracked<SurfaceData>("IDirect3DSurface9", {
+      devicePtr: d.ptr,
+      resourceType: D3DRTYPE_SURFACE,
+      width: init.width,
+      height: init.height,
+      format: init.format,
+      usage: init.usage ?? 0,
+      pool: init.pool ?? D3DPOOL_DEFAULT,
+      textureHandle: init.textureHandle ?? 0,
+      level: init.level ?? 0,
+      ownTexture: init.ownTexture ?? false,
+      isBackBuffer: init.isBackBuffer ?? false,
+      containerPtr: init.containerPtr ?? d.ptr,
+      shadow: 0,
+      shadowSize: surfaceByteSize(init.format, init.width, init.height),
+      lock: null,
+    })
+    d.owned.add(rec.ptr)
+    return rec
+  }
+
+  private isValid(ptr: number, expected: D3D9InterfaceName): boolean {
+    return ptr === 0 || this.om.lookup(ptr)?.interfaceName === expected
+  }
+
+  private bindObj(
+    d: DeviceData,
+    ptr: number,
+    iface: D3D9InterfaceName,
+    dsOff: number,
+    set: (p: number) => void
+  ): number {
+    if (!this.isValid(ptr, iface)) {
+      return D3DERR_INVALIDCALL
+    }
+    set(ptr)
+    this.wShared(d, dsOff, ptr)
+    return S_OK
   }
 
   private dispatchDevice9(
-    record: D3D9ObjectRecord,
+    rec: D3D9ObjectRecord,
     slot: number,
-    methodName: string,
-    arg: (index: number) => number
+    method: string,
+    arg: (i: number) => number
   ): number {
-    const device = this.devices.get(record.ptr)
-    if (!device) {
+    const d = this.devices.get(rec.ptr)
+    if (!d) {
       return D3DERR_INVALIDCALL
     }
-    const resourceCore = this.dispatchResourceCore(record, slot, methodName, arg, 0)
-    if (resourceCore !== undefined) {
-      return resourceCore
+    this.hydrateDevice(d)
+    const core = this.dispatchResource(rec, method, arg)
+    if (core !== undefined) {
+      return core
     }
-    switch (methodName) {
-      case "TestCooperativeLevel":
-        return S_OK
+    if (NOOP_OK.has(method)) {
+      return S_OK
+    }
+    const so = STUB_OUT[method]
+    if (so) {
+      this.setU32(arg(so[1]), 0)
+      return this.dStub(slot, method, "unimplemented", so[0])
+    }
+    switch (method) {
       case "GetAvailableTextureMem":
         return 256 * 1024 * 1024
-      case "EvictManagedResources":
-        return S_OK
-      case "GetDirect3D": {
-        const out = arg(0)
-        if (out !== 0) {
-          this.memory.setU32(out, device.d3d9Ptr)
-          if (device.d3d9Ptr !== 0) {
-            this.om.addRef(device.d3d9Ptr)
-          }
-        }
-        return S_OK
-      }
-      case "GetDeviceCaps": {
-        const out = arg(0)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        writeCaps(this.memory, out)
-        return S_OK
-      }
-      case "GetDisplayMode": {
-        const out = arg(1)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        writeDisplayMode(this.memory, out, {
-          width: device.present.backBufferWidth,
-          height: device.present.backBufferHeight,
-          refreshRate: this.refreshRate,
-          format: device.present.backBufferFormat,
-        })
-        return S_OK
-      }
-      case "GetCreationParameters": {
-        const out = arg(0)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        writeCreationParameters(this.memory, out, {
-          adapterOrdinal: device.adapterOrdinal,
-          deviceType: device.deviceType,
-          hFocusWindow: device.focusWindow,
-          behaviorFlags: device.behaviorFlags,
-        })
-        return S_OK
-      }
-      case "SetCursorProperties": {
-        device.cursorHotspotX = arg(0)
-        device.cursorHotspotY = arg(1)
-        device.cursorBitmap = arg(2)
-        return S_OK
-      }
-      case "SetCursorPosition": {
-        device.cursorX = arg(0) | 0
-        device.cursorY = arg(1) | 0
-        return 0
-      }
-      case "ShowCursor": {
-        const wasVisible = device.cursorVisible
-        device.cursorVisible = arg(0) !== 0
-        return wasVisible ? 1 : 0
-      }
-      case "CreateAdditionalSwapChain": {
-        const out = arg(1)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        const swap = this.createTrackedObject<SwapChainData>("IDirect3DSwapChain9", {
-          devicePtr: record.ptr,
-        })
-        this.memory.setU32(out, swap.ptr)
-        this.recordStub(
-          "IDirect3DDevice9",
-          slot,
-          methodName,
-          "additional swap chains share the Render Worker canvas"
-        )
-        return S_OK
-      }
-      case "GetSwapChain": {
-        const index = arg(0)
-        const out = arg(1)
-        if (index !== 0 || out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        this.memory.setU32(out, device.swapChainPtr)
-        if (device.swapChainPtr !== 0) {
-          this.om.addRef(device.swapChainPtr)
-        }
-        return S_OK
-      }
       case "GetNumberOfSwapChains":
         return 1
-      case "Reset": {
-        const paramsPtr = arg(0)
-        if (paramsPtr === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        const present = readPresentParameters(this.memory, paramsPtr)
-        const width = Math.max(1, present.backBufferWidth || device.present.backBufferWidth)
-        const height = Math.max(1, present.backBufferHeight || device.present.backBufferHeight)
-        device.present = {
-          ...present,
-          backBufferWidth: width,
-          backBufferHeight: height,
-          backBufferFormat: present.backBufferFormat || device.present.backBufferFormat,
-          backBufferCount: Math.max(1, present.backBufferCount || 1),
-        }
-        const backBuffer = this.om.lookup<SurfaceData>(device.backBufferPtr)
-        if (backBuffer) {
-          backBuffer.data.width = width
-          backBuffer.data.height = height
-          backBuffer.data.format = device.present.backBufferFormat
-          this.syncObjectMetadata(backBuffer)
-        }
-        this.resetDeviceState(device)
-        this.syncObjectMetadata(record)
-        this.recorder.recordResize(width, height)
-        return S_OK
-      }
-      case "Present": {
-        this.recordDevicePresent(device, record.handle)
-        return S_OK
-      }
-      case "GetBackBuffer": {
-        const swapIndex = arg(0)
-        const backIndex = arg(1)
-        const out = arg(3)
-        if (swapIndex !== 0 || out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        if (backIndex >= Math.max(1, device.present.backBufferCount)) {
-          return D3DERR_INVALIDCALL
-        }
-        this.memory.setU32(out, device.backBufferPtr)
-        this.om.addRef(device.backBufferPtr)
-        return S_OK
-      }
-      case "GetRasterStatus": {
-        // Device9::GetRasterStatus(pRasterStatus) takes a single out pointer.
-        const out = arg(0)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        writeRasterStatus(this.memory, out, true, 0)
-        return S_OK
-      }
-      case "SetDialogBoxMode":
-        this.recordStub("IDirect3DDevice9", slot, methodName, "dialog box mode is a no-op")
-        return S_OK
-      case "SetGammaRamp": {
-        const rampPtr = arg(2)
-        if (rampPtr !== 0) {
-          const bytes = this.memory.readBytes(rampPtr, 1536)
-          const view = new DataView(bytes.buffer)
-          for (let index = 0; index < 768; index += 1) {
-            device.gammaRamp[index] = view.getUint16(index * 2, true)
-          }
-        }
-        return 0
-      }
-      case "GetGammaRamp": {
-        const out = arg(1)
-        if (out !== 0) {
-          writeGammaRamp(this.memory, out)
-        }
-        return 0
-      }
-      case "CreateTexture":
-        return this.handleCreateTexture(device, slot, arg)
-      case "CreateVolumeTexture":
-      case "CreateCubeTexture": {
-        // d3d9.h 0-based arg indices: Cube ppCubeTexture=5, Volume ppVolumeTexture=7.
-        const out = arg(methodName === "CreateCubeTexture" ? 5 : 7)
-        if (out !== 0) {
-          this.memory.setU32(out, 0)
-        }
-        this.recordStub(
-          "IDirect3DDevice9",
-          slot,
-          methodName,
-          "cube/volume textures not yet implemented (2D Texture9 path is available)"
+      case "GetDirect3D":
+        return this.outPtr(arg(0), d.meta.d3d9Ptr)
+      case "GetDeviceCaps":
+        return this.reqPtr(arg(0), () => writeCaps(this.memory, arg(0)))
+      case "GetDisplayMode":
+        return this.reqPtr(arg(1), () =>
+          writeDisplayMode(this.memory, arg(1), {
+            width: d.meta.present.backBufferWidth,
+            height: d.meta.present.backBufferHeight,
+            refreshRate: this.refreshRate,
+            format: d.meta.present.backBufferFormat,
+          })
         )
-        return D3DERR_NOTAVAILABLE
-      }
+      case "GetCreationParameters":
+        return this.reqPtr(arg(0), () =>
+          writeU32s(this.memory, arg(0), d.meta.creationParams)
+        )
+      case "GetSwapChain":
+        return arg(0) !== 0 || arg(1) === 0
+          ? D3DERR_INVALIDCALL
+          : this.outPtr(arg(1), d.meta.swapChainPtr)
+      case "Reset":
+        return this.resetDevice(rec, d, arg(0))
+      case "Present":
+        this.recordPresent(d)
+        return S_OK
+      case "GetBackBuffer":
+        return arg(0) !== 0 ||
+          arg(3) === 0 ||
+          arg(1) >= Math.max(1, d.meta.present.backBufferCount)
+          ? D3DERR_INVALIDCALL
+          : this.outPtr(arg(3), d.meta.backBufferPtr)
+      case "GetRasterStatus":
+        return this.reqPtr(arg(0), () => writeU32s(this.memory, arg(0), [1, 0]))
+      case "ValidateDevice":
+      case "GetStreamSourceFreq":
+        return this.setU32(arg(method === "ValidateDevice" ? 0 : 1), 1)
+      case "CreateTexture":
+        return this.createTexture(d, slot, arg)
       case "CreateVertexBuffer":
-        return this.handleCreateVertexBuffer(device, slot, arg)
+        return this.createBuffer(d, false, arg)
       case "CreateIndexBuffer":
-        return this.handleCreateIndexBuffer(device, slot, arg)
-      case "CreateRenderTarget": {
-        const width = arg(0)
-        const height = arg(1)
-        const format = arg(2)
-        const multiSample = arg(3)
-        const quality = arg(4)
-        // d3d9.h: CreateRenderTarget(..., Lockable, ppSurface=6, pSharedHandle=7)
-        const out = arg(6)
-        if (out === 0 || width === 0 || height === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        const gpuCode = gpuFormatCode(format)
-        if (gpuCode === null) {
-          return D3DERR_NOTAVAILABLE
-        }
-        const handle = this.om.allocateGpuHandle()
-        this.recorder.recordCreateTexture(handle, width, height, gpuCode, 1)
-        const data: SurfaceData = {
-          ...resourceFields(device.ptr, D3DRTYPE_SURFACE),
-          width,
-          height,
-          format,
-          usage: D3DUSAGE_RENDERTARGET,
-          pool: D3DPOOL_DEFAULT,
-          multiSampleType: multiSample,
-          multiSampleQuality: quality,
-          texturePtr: 0,
-          textureHandle: handle,
-          level: 0,
-          ownTexture: true,
-          isBackBuffer: false,
-          containerPtr: record.ptr,
-          shadow: 0,
-          shadowSize: surfaceByteSize(format, width, height),
-          lock: null,
-        }
-        const surfaceRecord = this.createTrackedObject<SurfaceData>("IDirect3DSurface9", data, {
-          handle,
-        })
-        device.ownedObjects.add(surfaceRecord.ptr)
-        this.memory.setU32(out, surfaceRecord.ptr)
-        return S_OK
-      }
+        return this.createBuffer(d, true, arg)
+      case "CreateRenderTarget":
       case "CreateDepthStencilSurface": {
-        const width = arg(0)
-        const height = arg(1)
-        const format = arg(2)
-        const multiSample = arg(3)
-        const quality = arg(4)
-        // d3d9.h: CreateDepthStencilSurface(..., Discard, ppSurface=6, pSharedHandle=7)
-        const out = arg(6)
-        if (out === 0 || width === 0 || height === 0 || !isDepthFormat(format)) {
+        const isDs = method === "CreateDepthStencilSurface"
+        const [w, h, fmt, out] = [arg(0), arg(1), arg(2), arg(6)]
+        if (out === 0 || w === 0 || h === 0 || (isDs && !isDepthFormat(fmt))) {
           return D3DERR_INVALIDCALL
         }
-        const gpuCode = gpuFormatCode(format)
-        if (gpuCode === null) {
-          return D3DERR_NOTAVAILABLE
-        }
-        const handle = this.om.allocateGpuHandle()
-        this.recorder.recordCreateTexture(handle, width, height, gpuCode, 1)
-        const data: SurfaceData = {
-          ...resourceFields(device.ptr, D3DRTYPE_SURFACE),
-          width,
-          height,
-          format,
-          usage: D3DUSAGE_DEPTHSTENCIL,
-          pool: D3DPOOL_DEFAULT,
-          multiSampleType: multiSample,
-          multiSampleQuality: quality,
-          texturePtr: 0,
-          textureHandle: handle,
-          level: 0,
-          ownTexture: true,
-          isBackBuffer: false,
-          containerPtr: record.ptr,
-          shadow: 0,
-          shadowSize: surfaceByteSize(format, width, height),
-          lock: null,
-        }
-        const surfaceRecord = this.createTrackedObject<SurfaceData>("IDirect3DSurface9", data, {
-          handle,
-        })
-        device.ownedObjects.add(surfaceRecord.ptr)
-        this.memory.setU32(out, surfaceRecord.ptr)
-        return S_OK
+        const surf = this.createRenderable(
+          d,
+          w,
+          h,
+          fmt,
+          isDs ? D3DUSAGE_DEPTHSTENCIL : D3DUSAGE_RENDERTARGET
+        )
+        return surf ? this.setU32(out, surf.ptr) : D3DERR_NOTAVAILABLE
       }
-      case "UpdateSurface":
-      case "UpdateTexture":
-      case "GetRenderTargetData":
-      case "GetFrontBufferData":
-      case "StretchRect": {
-        const stubReason =
-          methodName === "StretchRect"
-            ? "StretchRect blit/copy not yet wired to GPU commands"
-            : `${methodName} synchronous readback/copy not yet wired (async mapAsync pending)`
-        this.recordStub("IDirect3DDevice9", slot, methodName, stubReason)
-        return E_NOTIMPL
+      case "CreateOffscreenPlainSurface": {
+        const [w, h, fmt, pool, out] = [arg(0), arg(1), arg(2), arg(3), arg(4)]
+        if (out === 0 || w === 0 || h === 0 || !formatInfo(fmt)) {
+          return D3DERR_INVALIDCALL
+        }
+        this.memory.setU32(
+          out,
+          this.createSurface(d, { width: w, height: h, format: fmt, pool }).ptr
+        )
+        return this.dStub(slot, method, "CPU shadow surface")
       }
-      case "CreateOffscreenPlainSurface":
-        return this.handleCreateOffscreenSurface(device, slot, arg)
       case "SetRenderTarget": {
-        const index = arg(0)
-        const surfacePtr = arg(1)
-        if (index >= 4) {
+        const [idx, ptr] = [arg(0), arg(1)]
+        if (idx >= 4) {
           return D3DERR_INVALIDCALL
         }
-        if (surfacePtr !== 0) {
-          const surface = this.om.lookup<SurfaceData>(surfacePtr)
-          if (!surface || surface.interfaceName !== "IDirect3DSurface9") {
+        if (ptr !== 0) {
+          const s = this.om.lookup<SurfaceData>(ptr)
+          if (
+            !s ||
+            s.interfaceName !== "IDirect3DSurface9" ||
+            (!s.data.isBackBuffer && !(s.data.usage & D3DUSAGE_RENDERTARGET))
+          ) {
             return D3DERR_INVALIDCALL
           }
-          device.renderTargets.set(index, surfacePtr)
+          d.renderTargets.set(idx, ptr)
         } else {
-          device.renderTargets.delete(index)
+          d.renderTargets.delete(idx)
         }
-        if (index === 0) {
-          this.logOnce(
-            "rt-offscreen",
-            "SetRenderTarget(0, offscreen) is shadowed only; draws still target the canvas backbuffer"
-          )
-        }
+        this.wShared(d, D3D9_DS.rt + idx, d.renderTargets.get(idx) ?? 0)
         return S_OK
       }
       case "GetRenderTarget": {
-        const index = arg(0)
-        const out = arg(1)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        const target = device.renderTargets.get(index) ?? (index === 0 ? device.backBufferPtr : 0)
-        if (target === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        this.memory.setU32(out, target)
-        this.om.addRef(target)
-        return S_OK
+        const t =
+          d.renderTargets.get(arg(0)) ??
+          (arg(0) === 0 ? d.meta.backBufferPtr : 0)
+        return arg(1) === 0 || t === 0
+          ? D3DERR_INVALIDCALL
+          : this.outPtr(arg(1), t)
       }
       case "SetDepthStencilSurface": {
-        const surfacePtr = arg(0)
-        if (surfacePtr !== 0) {
-          const surface = this.om.lookup<SurfaceData>(surfacePtr)
-          if (!surface || surface.interfaceName !== "IDirect3DSurface9") {
+        const ptr = arg(0)
+        if (ptr !== 0) {
+          const s = this.om.lookup<SurfaceData>(ptr)
+          if (
+            !s ||
+            s.interfaceName !== "IDirect3DSurface9" ||
+            !(s.data.usage & D3DUSAGE_DEPTHSTENCIL)
+          ) {
             return D3DERR_INVALIDCALL
           }
-          device.depthStencil = surfacePtr
-        } else {
-          device.depthStencil = 0
         }
-        this.logOnce(
-          "depth-attach",
-          "depth/stencil surfaces are shadowed; render pass depth attachment is pending"
+        d.depthStencil = ptr
+        this.wShared(d, D3D9_DS.depth, ptr)
+        return S_OK
+      }
+      case "GetDepthStencilSurface":
+        return arg(0) === 0 || d.depthStencil === 0
+          ? D3DERR_INVALIDCALL
+          : this.outPtr(arg(0), d.depthStencil)
+      case "Clear": {
+        const target = this.targetRef(
+          d.renderTargets.get(0) ?? d.meta.backBufferPtr,
+          true
+        )
+        const depth = this.targetRef(d.depthStencil, false)
+        this.recorder.recordClear(packD3DColorToGpuRgba(arg(3)), {
+          flags: arg(2),
+          colorHandle: target?.handle ?? 0,
+          colorLevel: target?.level ?? 0,
+          depthHandle: depth?.handle ?? 0,
+          depthLevel: depth?.level ?? 0,
+          depthBits: arg(4) >>> 0,
+          stencil: arg(5) & 0xff,
+        })
+        return S_OK
+      }
+      case "SetViewport":
+        return this.reqPtr(arg(0), () => {
+          d.viewport = readViewport(this.memory, arg(0))
+          this.publishViewport(d)
+        })
+      case "GetViewport":
+        return this.reqPtr(arg(0), () =>
+          writeViewport(this.memory, arg(0), d.viewport)
+        )
+      case "SetScissorRect":
+        return this.reqPtr(arg(0), () => {
+          d.scissorRect = readRect(this.memory, arg(0))
+          this.publishViewport(d)
+        })
+      case "GetScissorRect":
+        if (arg(0) !== 0) {
+          writeRect(this.memory, arg(0), d.scissorRect)
+        }
+        return S_OK
+      case "SetRenderState":
+        d.renderStates.set(arg(0), arg(1) >>> 0)
+        this.setIndexed(
+          d,
+          D3D9_DS.renderStates,
+          D3D9_DS.renderMask,
+          arg(0),
+          arg(1) >>> 0
         )
         return S_OK
-      }
-      case "GetDepthStencilSurface": {
-        const out = arg(0)
-        if (out === 0 || device.depthStencil === 0) {
+      case "GetRenderState":
+        return this.setU32(
+          arg(1),
+          d.renderStates.get(arg(0)) ?? DEF_RS[arg(0)] ?? 0
+        )
+      case "GetTexture":
+        return arg(0) >= D3D9_MAX_TEXTURE_STAGES
+          ? D3DERR_INVALIDCALL
+          : this.outPtr(arg(1), d.textures[arg(0)] ?? 0)
+      case "SetTexture":
+        if (
+          arg(0) >= D3D9_MAX_TEXTURE_STAGES ||
+          (arg(1) !== 0 && !this.om.lookup(arg(1)))
+        ) {
           return D3DERR_INVALIDCALL
         }
-        this.memory.setU32(out, device.depthStencil)
-        this.om.addRef(device.depthStencil)
+        d.textures[arg(0)] = arg(1)
+        this.wShared(d, D3D9_DS.textures + arg(0), arg(1))
         return S_OK
-      }
-      case "BeginScene":
-        device.inScene = true
-        return S_OK
-      case "EndScene":
-        device.inScene = false
-        return S_OK
-      case "Clear": {
-        const rectCount = arg(0)
-        const rectPtr = arg(1)
-        const flags = arg(2)
-        const color = arg(3)
-        if ((flags & D3DCLEAR_TARGET) !== 0) {
-          this.recorder.recordClear(packD3DColorToGpuRgba(color))
+      case "GetSamplerState":
+        return this.setU32(
+          arg(2),
+          (d.samplerStates.get(arg(0))?.get(arg(1)) ??
+            DEF_SAMP[arg(1)] ??
+            0) >>> 0
+        )
+      case "SetSamplerState": {
+        const [st, t, val] = [arg(0), arg(1), arg(2) >>> 0]
+        if (st >= D3D9_MAX_TEXTURE_STAGES) {
+          return D3DERR_INVALIDCALL
         }
-        if ((flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) !== 0) {
-          this.recordStub(
-            "IDirect3DDevice9",
-            slot,
-            methodName,
-            "depth/stencil clear is not attached to the WebGPU render pass yet"
+        const m = d.samplerStates.get(st) ?? new Map<number, number>()
+        m.set(t, val)
+        d.samplerStates.set(st, m)
+        if (t < 16) {
+          this.setIndexed(
+            d,
+            D3D9_DS.samplers,
+            D3D9_DS.samplerMask,
+            st * 16 + t,
+            val
           )
         }
-        if (rectCount > 0 && rectPtr !== 0) {
-          this.logOnce("clear-rects", "Clear with D3DRECT list treats the clear as full-target")
-        }
         return S_OK
       }
-      case "SetTransform": {
-        const state = arg(0)
-        const matrixPtr = arg(1)
-        if (matrixPtr === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        device.transforms.set(state, new Float32Array(readMatrix(this.memory, matrixPtr)))
-        return S_OK
-      }
-      case "GetTransform": {
-        const state = arg(0)
-        const out = arg(1)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        writeMatrix(this.memory, out, device.transforms.get(state) ?? identityMatrix())
-        return S_OK
-      }
-      case "MultiplyTransform": {
-        const state = arg(0)
-        const matrixPtr = arg(1)
-        if (matrixPtr === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        const incoming = readMatrix(this.memory, matrixPtr)
-        const current = device.transforms.get(state) ?? identityMatrix()
-        const result = new Float32Array(16)
-        for (let row = 0; row < 4; row += 1) {
-          for (let col = 0; col < 4; col += 1) {
-            let sum = 0
-            for (let k = 0; k < 4; k += 1) {
-              sum += (current[row * 4 + k] ?? 0) * (incoming[k * 4 + col] ?? 0)
-            }
-            result[row * 4 + col] = sum
-          }
-        }
-        device.transforms.set(state, result)
-        return S_OK
-      }
-      case "SetViewport": {
-        const viewportPtr = arg(0)
-        if (viewportPtr === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        device.viewport = readViewport(this.memory, viewportPtr)
-        return S_OK
-      }
-      case "GetViewport": {
-        const out = arg(0)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        writeViewport(this.memory, out, device.viewport)
-        return S_OK
-      }
-      case "SetMaterial": {
-        const ptr = arg(0)
-        if (ptr !== 0) {
-          device.material = readMaterial9(this.memory, ptr)
-        }
-        return S_OK
-      }
-      case "GetMaterial": {
-        const out = arg(0)
-        if (out !== 0) {
-          writeMaterial9(this.memory, out, device.material)
-        }
-        return S_OK
-      }
-      case "SetLight": {
-        const index = arg(0)
-        const ptr = arg(1)
-        if (ptr !== 0) {
-          device.lights.set(index, readLight9(this.memory, ptr))
-        }
-        return S_OK
-      }
-      case "GetLight": {
-        const index = arg(0)
-        const out = arg(1)
-        if (out !== 0) {
-          writeLight9(this.memory, out, device.lights.get(index) ?? DEFAULT_LIGHT9)
-        }
-        return S_OK
-      }
-      case "LightEnable": {
-        device.lightEnabled.set(arg(0), arg(1) !== 0)
-        return S_OK
-      }
-      case "GetLightEnable": {
-        const out = arg(1)
-        if (out !== 0) {
-          this.memory.setU32(out, device.lightEnabled.get(arg(0)) ? 1 : 0)
-        }
-        return S_OK
-      }
-      case "SetClipPlane": {
-        const index = arg(0)
-        const ptr = arg(1)
-        if (ptr === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        const bytes = this.memory.readBytes(ptr, 16)
-        device.clipPlanes.set(index, new Float32Array(bytes.buffer, 0, 4))
-        return S_OK
-      }
-      case "GetClipPlane": {
-        const index = arg(0)
-        const out = arg(1)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        const plane = device.clipPlanes.get(index) ?? new Float32Array(4)
-        this.memory.writeBytes(out, new Uint8Array(plane.buffer, plane.byteOffset, 16))
-        return S_OK
-      }
-      case "SetRenderState": {
-        device.renderStates.set(arg(0), arg(1) >>> 0)
-        return S_OK
-      }
-      case "GetRenderState": {
-        const state = arg(0)
-        const out = arg(1)
-        if (out !== 0) {
-          this.memory.setU32(out, device.renderStates.get(state) ?? defaultRenderState(state))
-        }
-        return S_OK
-      }
-      case "CreateStateBlock":
-      case "BeginStateBlock":
-      case "EndStateBlock": {
-        this.recordStub(
-          "IDirect3DDevice9",
-          slot,
-          methodName,
-          "state block API is unused by shaderapivk"
-        )
-        if (methodName === "CreateStateBlock" || methodName === "EndStateBlock") {
-          const out = arg(methodName === "CreateStateBlock" ? 1 : 0)
-          if (out !== 0) {
-            this.memory.setU32(out, 0)
-          }
-        }
-        return E_NOTIMPL
-      }
-      case "SetClipStatus": {
-        this.logOnce("clipstatus", "SetClipStatus is shadow-only/no-op")
-        return S_OK
-      }
-      case "GetClipStatus": {
-        const out = arg(0)
-        if (out !== 0) {
-          writeClipStatus(this.memory, out)
-        }
-        return S_OK
-      }
-      case "GetTexture": {
-        const stage = arg(0)
-        const out = arg(1)
-        if (stage >= D3D9_MAX_TEXTURE_STAGES) {
-          return D3DERR_INVALIDCALL
-        }
-        const texture = device.textures[stage] ?? 0
-        if (out !== 0) {
-          this.memory.setU32(out, texture)
-          if (texture !== 0) {
-            this.om.addRef(texture)
-          }
-        }
-        return S_OK
-      }
-      case "SetTexture": {
-        const stage = arg(0)
-        const texture = arg(1)
-        if (stage >= D3D9_MAX_TEXTURE_STAGES) {
-          return D3DERR_INVALIDCALL
-        }
-        if (texture !== 0) {
-          const textureRecord = this.om.lookup(texture)
-          if (!textureRecord) {
-            return D3DERR_INVALIDCALL
-          }
-        }
-        device.textures[stage] = texture
-        return S_OK
-      }
-      case "GetTextureStageState": {
-        const stage = arg(0)
-        const type = arg(1)
-        const out = arg(2)
-        if (out !== 0) {
-          this.memory.setU32(out, device.textureStageStates.get(stage)?.get(type) ?? 0)
-        }
-        return S_OK
-      }
-      case "SetTextureStageState": {
-        const stage = arg(0)
-        const type = arg(1)
-        const value = arg(2) >>> 0
-        const map = device.textureStageStates.get(stage) ?? new Map<number, number>()
-        map.set(type, value)
-        device.textureStageStates.set(stage, map)
-        return S_OK
-      }
-      case "GetSamplerState": {
-        const stage = arg(0)
-        const type = arg(1)
-        const out = arg(2)
-        if (out !== 0) {
-          const value =
-            device.samplerStates.get(stage)?.get(type) ?? DEFAULT_SAMPLER_STATES[type] ?? 0
-          this.memory.setU32(out, value >>> 0)
-        }
-        return S_OK
-      }
-      case "SetSamplerState": {
-        const stage = arg(0)
-        const type = arg(1)
-        const value = arg(2) >>> 0
-        if (stage >= D3D9_MAX_TEXTURE_STAGES) {
-          return D3DERR_INVALIDCALL
-        }
-        const map = device.samplerStates.get(stage) ?? new Map<number, number>()
-        map.set(type, value)
-        device.samplerStates.set(stage, map)
-        return S_OK
-      }
-      case "ValidateDevice": {
-        const out = arg(0)
-        if (out !== 0) {
-          this.memory.setU32(out, 1)
-        }
-        return S_OK
-      }
-      case "SetPaletteEntries":
-      case "SetCurrentTexturePalette":
-        this.logOnce("palette", "palette APIs are no-ops (shaders sample textures directly)")
-        return S_OK
-      case "GetPaletteEntries": {
-        const out = arg(1)
-        if (out !== 0) {
-          this.memory.writeBytes(out, new Uint8Array(1024))
-        }
-        return S_OK
-      }
-      case "GetCurrentTexturePalette": {
-        const out = arg(0)
-        if (out !== 0) {
-          this.memory.setU32(out, 0)
-        }
-        return S_OK
-      }
-      case "SetScissorRect": {
-        const ptr = arg(0)
-        if (ptr === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        device.scissorRect = readRect(this.memory, ptr)
-        return S_OK
-      }
-      case "GetScissorRect": {
-        const out = arg(0)
-        if (out !== 0) {
-          writeRect(this.memory, out, device.scissorRect)
-        }
-        return S_OK
-      }
-      case "SetSoftwareVertexProcessing":
-        device.softwareVertexProcessing = arg(0) !== 0
-        return S_OK
-      case "GetSoftwareVertexProcessing":
-        return device.softwareVertexProcessing ? 1 : 0
-      case "SetNPatchMode":
-        device.npatchSegments = bitsToFloat(arg(0))
-        return 0
-      case "GetNPatchMode":
-        return floatToBits(device.npatchSegments)
-      case "DrawPrimitive": {
-        const primitiveType = arg(0)
-        const startVertex = arg(1)
-        const primitiveCount = arg(2)
-        return this.recordDraw(device, slot, methodName, {
+      case "DrawPrimitive":
+        return this.recordDraw(d, slot, method, {
           indexed: false,
-          primitiveType,
-          startVertex,
-          primitiveCount,
+          primitiveType: arg(0),
+          startVertex: arg(1),
+          primitiveCount: arg(2),
         })
-      }
-      case "DrawIndexedPrimitive": {
-        const primitiveType = arg(0)
-        const drawBaseVertexIndex = arg(1) | 0
-        const minVertexIndex = arg(2)
-        const numVertices = arg(3)
-        const startIndex = arg(4)
-        const primitiveCount = arg(5)
-        void minVertexIndex
-        void numVertices
-        // D3D9 adds SetIndices' base vertex to DrawIndexedPrimitive's BaseVertexIndex.
-        const baseVertexIndex = (drawBaseVertexIndex + (device.indicesBaseVertex | 0)) | 0
-        return this.recordDraw(device, slot, methodName, {
+      case "DrawIndexedPrimitive":
+        return this.recordDraw(d, slot, method, {
           indexed: true,
-          primitiveType,
-          baseVertexIndex,
-          startIndex,
-          primitiveCount,
+          primitiveType: arg(0),
+          baseVertexIndex: ((arg(1) | 0) + (d.indicesBaseVertex | 0)) | 0,
+          startIndex: arg(4),
+          primitiveCount: arg(5),
         })
-      }
       case "DrawPrimitiveUP":
-      case "DrawIndexedPrimitiveUP": {
-        this.recordStub(
-          "IDirect3DDevice9",
+      case "DrawIndexedPrimitiveUP":
+        return this.recordDrawUP(
+          d,
           slot,
-          methodName,
-          "user-pointer draws are stubbed; source uses DrawIndexedPrimitive with buffers"
+          method,
+          method === "DrawIndexedPrimitiveUP",
+          arg
         )
-        return S_OK
-      }
-      case "ProcessVertices": {
-        this.recordStub(
-          "IDirect3DDevice9",
-          slot,
-          methodName,
-          "ProcessVertices stream-out not implemented"
-        )
-        return E_NOTIMPL
-      }
-      case "CreateVertexDeclaration":
-        return this.handleCreateVertexDeclaration(device, slot, arg)
-      case "SetVertexDeclaration": {
-        const declPtr = arg(0)
-        if (declPtr !== 0) {
-          const decl = this.om.lookup(declPtr)
-          if (!decl || decl.interfaceName !== "IDirect3DVertexDeclaration9") {
-            return D3DERR_INVALIDCALL
-          }
-        }
-        device.vertexDeclaration = declPtr
-        return S_OK
-      }
-      case "GetVertexDeclaration": {
-        const out = arg(0)
-        if (out !== 0) {
-          this.memory.setU32(out, device.vertexDeclaration)
-          if (device.vertexDeclaration !== 0) {
-            this.om.addRef(device.vertexDeclaration)
-          }
-        }
-        return S_OK
-      }
-      case "SetFVF":
-        device.fvf = arg(0) >>> 0
-        this.logOnce(
-          "fvf",
-          "SetFVF stores the FVF; vertex declarations are the supported input path"
-        )
-        return S_OK
-      case "GetFVF": {
-        const out = arg(0)
-        if (out !== 0) {
-          this.memory.setU32(out, device.fvf)
-        }
-        return S_OK
-      }
-      case "CreateVertexShader":
-        return this.handleCreateShader(device, slot, "vertex", arg(0), arg(1))
-      case "CreatePixelShader":
-        return this.handleCreateShader(device, slot, "pixel", arg(0), arg(1))
-      case "SetVertexShader": {
-        const ptr = arg(0)
-        if (ptr !== 0) {
-          const shader = this.om.lookup(ptr)
-          if (!shader || shader.interfaceName !== "IDirect3DVertexShader9") {
-            return D3DERR_INVALIDCALL
-          }
-        }
-        device.vertexShader = ptr
-        return S_OK
-      }
-      case "SetPixelShader": {
-        const ptr = arg(0)
-        if (ptr !== 0) {
-          const shader = this.om.lookup(ptr)
-          if (!shader || shader.interfaceName !== "IDirect3DPixelShader9") {
-            return D3DERR_INVALIDCALL
-          }
-        }
-        device.pixelShader = ptr
-        return S_OK
-      }
-      case "GetVertexShader": {
-        const out = arg(0)
-        if (out !== 0) {
-          this.memory.setU32(out, device.vertexShader)
-          if (device.vertexShader !== 0) {
-            this.om.addRef(device.vertexShader)
-          }
-        }
-        return S_OK
-      }
-      case "GetPixelShader": {
-        const out = arg(0)
-        if (out !== 0) {
-          this.memory.setU32(out, device.pixelShader)
-          if (device.pixelShader !== 0) {
-            this.om.addRef(device.pixelShader)
-          }
-        }
-        return S_OK
-      }
-      case "SetVertexShaderConstantF":
-        return this.uploadFloatConstants(device, "vertex", arg(0), arg(1), arg(2))
-      case "SetPixelShaderConstantF":
-        return this.uploadFloatConstants(device, "pixel", arg(0), arg(1), arg(2))
-      case "SetVertexShaderConstantB":
-        return this.uploadBoolConstants(device, "vertex", arg(0), arg(1), arg(2))
-      case "SetPixelShaderConstantB":
-        return this.uploadBoolConstants(device, "pixel", arg(0), arg(1), arg(2))
-      case "SetVertexShaderConstantI":
-        return this.uploadIntConstants(device, "vertex", arg(0), arg(1), arg(2))
-      case "SetPixelShaderConstantI":
-        return this.uploadIntConstants(device, "pixel", arg(0), arg(1), arg(2))
-      case "GetVertexShaderConstantF":
-        return this.downloadFloatConstants(device, "vertex", arg(0), arg(1), arg(2))
-      case "GetPixelShaderConstantF":
-        return this.downloadFloatConstants(device, "pixel", arg(0), arg(1), arg(2))
-      case "GetVertexShaderConstantB":
-        return this.downloadBoolConstants(device, "vertex", arg(0), arg(1), arg(2))
-      case "GetPixelShaderConstantB":
-        return this.downloadBoolConstants(device, "pixel", arg(0), arg(1), arg(2))
-      case "GetVertexShaderConstantI":
-        return this.downloadIntConstants(device, "vertex", arg(0), arg(1), arg(2))
-      case "GetPixelShaderConstantI":
-        return this.downloadIntConstants(device, "pixel", arg(0), arg(1), arg(2))
-      case "DrawRectPatch":
-      case "DrawTriPatch":
-        this.recordStub("IDirect3DDevice9", slot, methodName, "N-patches not implemented")
-        return S_OK
-      case "SetStreamSource": {
-        const stream = arg(0)
-        const vbPtr = arg(1)
-        const offset = arg(2)
-        const stride = arg(3)
-        if (stream >= 16) {
+      case "CreateVertexDeclaration": {
+        if (arg(0) === 0 || arg(1) === 0) {
           return D3DERR_INVALIDCALL
         }
-        if (vbPtr !== 0) {
-          const vb = this.om.lookup(vbPtr)
-          if (!vb || vb.interfaceName !== "IDirect3DVertexBuffer9") {
-            return D3DERR_INVALIDCALL
+        const vd = this.createTracked<VDeclData>(
+          "IDirect3DVertexDeclaration9",
+          {
+            devicePtr: d.ptr,
+            resourceType: D3DRTYPE_VERTEXDECLARATION,
+            elements: readVertexElements(this.memory, arg(0)),
           }
+        )
+        d.owned.add(vd.ptr)
+        return this.setU32(arg(1), vd.ptr)
+      }
+      case "SetVertexDeclaration":
+        return this.bindObj(
+          d,
+          arg(0),
+          "IDirect3DVertexDeclaration9",
+          D3D9_DS.decl,
+          (p) => {
+            d.vertexDeclaration = p
+          }
+        )
+      case "GetVertexDeclaration":
+        return this.outPtr(arg(0), d.vertexDeclaration)
+      case "SetFVF":
+        d.fvf = arg(0) >>> 0
+        this.wShared(d, D3D9_DS.fvf, d.fvf)
+        return S_OK
+      case "GetFVF":
+        return this.setU32(arg(0), d.fvf)
+      case "CreateVertexShader":
+      case "CreatePixelShader":
+        return this.createShader(
+          d,
+          slot,
+          method === "CreateVertexShader" ? "vertex" : "pixel",
+          arg(0),
+          arg(1)
+        )
+      case "SetVertexShader":
+        return this.bindObj(
+          d,
+          arg(0),
+          "IDirect3DVertexShader9",
+          D3D9_DS.vs,
+          (p) => {
+            d.vertexShader = p
+          }
+        )
+      case "SetPixelShader":
+        return this.bindObj(
+          d,
+          arg(0),
+          "IDirect3DPixelShader9",
+          D3D9_DS.ps,
+          (p) => {
+            d.pixelShader = p
+          }
+        )
+      case "GetVertexShader":
+        return this.outPtr(arg(0), d.vertexShader)
+      case "GetPixelShader":
+        return this.outPtr(arg(0), d.pixelShader)
+      case "SetStreamSource": {
+        const [st, vb, off, stride] = [arg(0), arg(1), arg(2), arg(3)]
+        if (st >= 16 || !this.isValid(vb, "IDirect3DVertexBuffer9")) {
+          return D3DERR_INVALIDCALL
         }
-        if (vbPtr === 0) {
-          device.streams.delete(stream)
+        if (vb === 0) {
+          d.streams.delete(st)
         } else {
-          device.streams.set(stream, { vbPtr, offset, stride })
+          d.streams.set(st, { vbPtr: vb, offset: off, stride })
         }
+        this.withShared(d, (v) =>
+          v.set(
+            [vb | 0, vb === 0 ? 0 : off | 0, vb === 0 ? 0 : stride | 0],
+            D3D9_DS.streams + st * 4
+          )
+        )
         return S_OK
       }
       case "GetStreamSource": {
-        const stream = arg(0)
-        const ppStream = arg(1)
-        const pOffset = arg(2)
-        const pStride = arg(3)
-        const binding = device.streams.get(stream)
-        if (ppStream !== 0) {
-          this.memory.setU32(ppStream, binding?.vbPtr ?? 0)
-          if (binding && binding.vbPtr !== 0) {
-            this.om.addRef(binding.vbPtr)
-          }
-        }
-        if (pOffset !== 0) {
-          this.memory.setU32(pOffset, binding?.offset ?? 0)
-        }
-        if (pStride !== 0) {
-          this.memory.setU32(pStride, binding?.stride ?? 0)
-        }
-        return S_OK
-      }
-      case "SetStreamSourceFreq": {
-        device.streamFreqs.set(arg(0), arg(1) >>> 0)
-        if (arg(1) >>> 0 !== 1) {
-          this.logOnce(
-            "streamfreq",
-            "SetStreamSourceFreq instancing is shadow-only (stepMode=vertex)"
-          )
-        }
-        return S_OK
-      }
-      case "GetStreamSourceFreq": {
-        const out = arg(1)
-        if (out !== 0) {
-          this.memory.setU32(out, device.streamFreqs.get(arg(0)) ?? 1)
-        }
-        return S_OK
+        const b = d.streams.get(arg(0))
+        this.outPtr(arg(1), b?.vbPtr ?? 0)
+        this.setU32(arg(2), b?.offset ?? 0)
+        return this.setU32(arg(3), b?.stride ?? 0)
       }
       case "SetIndices": {
-        const ibPtr = arg(0)
-        const baseVertexIndex = arg(1) >>> 0
-        if (ibPtr !== 0) {
-          const ib = this.om.lookup(ibPtr)
-          if (!ib || ib.interfaceName !== "IDirect3DIndexBuffer9") {
-            return D3DERR_INVALIDCALL
-          }
+        const [ib, bv] = [arg(0), arg(1) >>> 0]
+        if (!this.isValid(ib, "IDirect3DIndexBuffer9")) {
+          return D3DERR_INVALIDCALL
         }
-        device.indices = ibPtr
-        device.indicesBaseVertex = baseVertexIndex
+        d.indices = ib
+        d.indicesBaseVertex = bv
+        this.withShared(d, (v) => {
+          v[D3D9_DS.indices] = ib | 0
+          v[D3D9_DS.baseVertex] = bv | 0
+        })
         return S_OK
       }
-      case "GetIndices": {
-        const out = arg(0)
-        const baseVertexOut = arg(1)
-        if (out !== 0) {
-          this.memory.setU32(out, device.indices)
-          if (device.indices !== 0) {
-            this.om.addRef(device.indices)
-          }
+      case "GetIndices":
+        this.outPtr(arg(0), d.indices)
+        return this.setU32(arg(1), d.indicesBaseVertex)
+      case "CreateQuery": {
+        if (arg(1) === 0) {
+          return D3DERR_INVALIDCALL
         }
-        if (baseVertexOut !== 0) {
-          this.memory.setU32(baseVertexOut, device.indicesBaseVertex)
-        }
-        return S_OK
+        const q = this.createTracked<QueryData>("IDirect3DQuery9", {
+          devicePtr: d.ptr,
+          resourceType: 0,
+          queryType: arg(0),
+        })
+        d.owned.add(q.ptr)
+        return this.setU32(arg(1), q.ptr)
       }
-      case "CreateQuery":
-        return this.handleCreateQuery(device, slot, arg)
-      default:
-        this.recordStub(
-          "IDirect3DDevice9",
-          slot,
-          methodName,
-          "not implemented in D3D9->WebGPU shim v1"
-        )
-        return E_NOTIMPL
+      default: {
+        const cm = /^(Set|Get)(Vertex|Pixel)ShaderConstant([FBI])$/.exec(method)
+        if (cm) {
+          return this.transferConst(
+            d,
+            cm[2] === "Vertex" ? "vertex" : "pixel",
+            cm[3] === "F" ? "float" : cm[3] === "B" ? "bool" : "int",
+            arg(0),
+            arg(1),
+            arg(2),
+            cm[1] === "Set"
+          )
+        }
+        return this.dStub(slot, method, "not implemented", E_NOTIMPL)
+      }
     }
   }
 
-  private handleCreateTexture(
-    device: DeviceData,
-    slot: number,
-    arg: (index: number) => number
+  private resetDevice(
+    rec: D3D9ObjectRecord,
+    d: DeviceData,
+    paramsPtr: number
   ): number {
-    const width = arg(0)
-    const height = arg(1)
-    const levelsArg = arg(2)
-    const usage = arg(3)
-    const format = arg(4)
-    const pool = arg(5)
-    // d3d9.h: CreateTexture(..., Pool=5, ppTexture=6, pSharedHandle=7)
-    const out = arg(6)
-    if (out === 0 || width === 0 || height === 0) {
+    if (paramsPtr === 0) {
       return D3DERR_INVALIDCALL
     }
-    const gpuCode = gpuFormatCode(format)
-    if (gpuCode === null) {
-      this.recordStub(
-        "IDirect3DDevice9",
+    const p = readPresentParameters(this.memory, paramsPtr)
+    const w = Math.max(1, p.backBufferWidth || d.meta.present.backBufferWidth)
+    const h = Math.max(1, p.backBufferHeight || d.meta.present.backBufferHeight)
+    d.meta.present = {
+      ...p,
+      backBufferWidth: w,
+      backBufferHeight: h,
+      backBufferFormat: p.backBufferFormat || d.meta.present.backBufferFormat,
+      backBufferCount: Math.max(1, p.backBufferCount || 1),
+    }
+    const bb = this.om.lookup<SurfaceData>(d.meta.backBufferPtr)
+    if (bb) {
+      bb.data.width = w
+      bb.data.height = h
+      bb.data.format = d.meta.present.backBufferFormat
+      this.syncMeta(bb)
+    }
+    d.renderStates.clear()
+    d.samplerStates.clear()
+    d.textures.fill(0)
+    d.streams.clear()
+    d.renderTargets.clear()
+    d.indices = 0
+    d.indicesBaseVertex = 0
+    d.vertexShader = 0
+    d.pixelShader = 0
+    d.vertexDeclaration = 0
+    d.fvf = 0
+    d.depthStencil = 0
+    d.viewport = { x: 0, y: 0, width: w, height: h, minZ: 0, maxZ: 1 }
+    d.scissorRect = { x1: 0, y1: 0, x2: w, y2: h }
+    for (const a of [
+      d.shadows.vsFloat,
+      d.shadows.psFloat,
+      d.shadows.vsBool,
+      d.shadows.psBool,
+      d.shadows.vsInt,
+      d.shadows.psInt,
+    ]) {
+      a.fill(0)
+    }
+    this.withShared(d, (v) => {
+      v.fill(0, D3D9_DS.renderStates, D3D9_DS.words)
+      this.publishViewport(d, v)
+    })
+    this.syncMeta(rec)
+    this.recorder.recordResize(w, h)
+    return S_OK
+  }
+
+  private createTexture(
+    d: DeviceData,
+    slot: number,
+    arg: (i: number) => number
+  ): number {
+    const [w, h, lvls, usage, fmt, pool, out] = [
+      arg(0),
+      arg(1),
+      arg(2),
+      arg(3),
+      arg(4),
+      arg(5),
+      arg(6),
+    ]
+    if (out === 0 || w === 0 || h === 0) {
+      return D3DERR_INVALIDCALL
+    }
+    const code = gpuFormatCode(fmt)
+    if (code === null) {
+      return this.dStub(
         slot,
         "CreateTexture",
-        `unsupported texture format ${format}`
-      )
-      return D3DERR_NOTAVAILABLE
-    }
-    const maxLevels = Math.floor(Math.log2(Math.max(width, height))) + 1
-    const levels = levelsArg === 0 ? maxLevels : Math.min(Math.max(1, levelsArg), maxLevels)
-    const info = formatInfo(format)
-    if (info?.approximate) {
-      this.logOnce(
-        `fmt:${format}`,
-        `CreateTexture: format ${info.name} uses approximate WebGPU format ${info.webgpu}`
+        `bad fmt ${fmt}`,
+        D3DERR_NOTAVAILABLE
       )
     }
+    const maxL = Math.floor(Math.log2(Math.max(w, h))) + 1
+    const levels = lvls === 0 ? maxL : Math.min(Math.max(1, lvls), maxL)
     const handle = this.om.allocateGpuHandle()
-    this.recorder.recordCreateTexture(handle, width, height, gpuCode, levels)
-    const data: TextureData = {
-      ...resourceFields(device.ptr, D3DRTYPE_TEXTURE),
-      width,
-      height,
-      levels,
-      format,
-      usage,
-      pool,
-      surfaces: new Map(),
-      lod: levels,
-      autoGenFilterType: 2,
-    }
-    const record = this.createTrackedObject<TextureData>("IDirect3DTexture9", data, { handle })
-    device.ownedObjects.add(record.ptr)
-    this.memory.setU32(out, record.ptr)
-    return S_OK
-  }
-
-  private handleCreateVertexBuffer(
-    device: DeviceData,
-    slot: number,
-    arg: (index: number) => number
-  ): number {
-    const length = arg(0)
-    const usage = arg(1)
-    const fvf = arg(2)
-    const pool = arg(3)
-    const out = arg(4)
-    if (out === 0 || length === 0 || length > 64 * 1024 * 1024) {
-      return D3DERR_INVALIDCALL
-    }
-    const handle = this.om.allocateGpuHandle()
-    const gpuUsage = GPU_BUFFER_USAGE_VERTEX | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC
-    this.recorder.recordCreateBuffer(handle, length, gpuUsage)
-    const shadow = this.allocator.alloc(length)
-    const data: VertexBufferData = {
-      ...resourceFields(device.ptr, D3DRTYPE_VERTEXBUFFER),
-      size: length,
-      usage,
-      pool,
-      fvf,
-      shadow,
-      lock: null,
-    }
-    const record = this.createTrackedObject<VertexBufferData>("IDirect3DVertexBuffer9", data, {
-      handle,
-    })
-    device.ownedObjects.add(record.ptr)
-    this.memory.setU32(out, record.ptr)
-    void slot
-    return S_OK
-  }
-
-  private handleCreateIndexBuffer(
-    device: DeviceData,
-    slot: number,
-    arg: (index: number) => number
-  ): number {
-    const length = arg(0)
-    const usage = arg(1)
-    const format = arg(2)
-    const pool = arg(3)
-    const out = arg(4)
-    if (out === 0 || length === 0 || length > 64 * 1024 * 1024 || length % 2 !== 0) {
-      return D3DERR_INVALIDCALL
-    }
-    if (format !== D3DFMT_INDEX16 && format !== D3DFMT_INDEX32) {
-      return D3DERR_INVALIDCALL
-    }
-    const handle = this.om.allocateGpuHandle()
-    const gpuUsage = GPU_BUFFER_USAGE_INDEX | GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC
-    this.recorder.recordCreateBuffer(handle, length, gpuUsage)
-    const shadow = this.allocator.alloc(length)
-    const data: IndexBufferData = {
-      ...resourceFields(device.ptr, D3DRTYPE_INDEXBUFFER),
-      size: length,
-      usage,
-      pool,
-      format,
-      indexFormat: format === D3DFMT_INDEX16 ? "uint16" : "uint32",
-      bytesPerIndex: format === D3DFMT_INDEX16 ? 2 : 4,
-      shadow,
-      lock: null,
-    }
-    const record = this.createTrackedObject<IndexBufferData>("IDirect3DIndexBuffer9", data, {
-      handle,
-    })
-    device.ownedObjects.add(record.ptr)
-    this.memory.setU32(out, record.ptr)
-    void slot
-    return S_OK
-  }
-
-  private handleCreateOffscreenSurface(
-    device: DeviceData,
-    slot: number,
-    arg: (index: number) => number
-  ): number {
-    const width = arg(0)
-    const height = arg(1)
-    const format = arg(2)
-    const pool = arg(3)
-    // d3d9.h: CreateOffscreenPlainSurface(..., Pool=3, ppSurface=4, pSharedHandle=5)
-    const out = arg(4)
-    if (out === 0 || width === 0 || height === 0 || !formatInfo(format)) {
-      return D3DERR_INVALIDCALL
-    }
-    if (pool !== D3DPOOL_SYSTEMMEM && pool !== D3DPOOL_SCRATCH && pool !== D3DPOOL_DEFAULT) {
-      return D3DERR_INVALIDCALL
-    }
-    void slot
-    const record = this.createSurfaceObject(device, width, height, format, 0, pool, 0, 0, {
-      texturePtr: 0,
-      textureHandle: 0,
-      level: 0,
-      ownTexture: false,
-      isBackBuffer: false,
-      containerPtr: device.ptr,
-    })
-    this.memory.setU32(out, record.ptr)
-    this.recordStub(
-      "IDirect3DDevice9",
-      slot,
-      "CreateOffscreenPlainSurface",
-      "offscreen plain surfaces are CPU-lock shadows (GPU readback/copy pending)"
+    this.recorder.recordCreateTexture(handle, w, h, code, levels)
+    const rec = this.createTracked<TextureData>(
+      "IDirect3DTexture9",
+      {
+        devicePtr: d.ptr,
+        resourceType: D3DRTYPE_TEXTURE,
+        width: w,
+        height: h,
+        levels,
+        format: fmt,
+        usage,
+        pool,
+        surfaces: new Map(),
+      },
+      { handle }
     )
-    return S_OK
+    d.owned.add(rec.ptr)
+    return this.setU32(out, rec.ptr)
   }
 
-  private handleCreateVertexDeclaration(
-    device: DeviceData,
-    slot: number,
-    arg: (index: number) => number
+  private createBuffer(
+    d: DeviceData,
+    isIdx: boolean,
+    arg: (i: number) => number
   ): number {
-    const elementsPtr = arg(0)
-    const out = arg(1)
-    if (elementsPtr === 0 || out === 0) {
+    const [len, usage, third, pool, out] = [
+      arg(0),
+      arg(1),
+      arg(2),
+      arg(3),
+      arg(4),
+    ]
+    if (
+      out === 0 ||
+      len === 0 ||
+      len > 64 * 1024 * 1024 ||
+      (isIdx &&
+        (len % 2 !== 0 ||
+          (third !== D3DFMT_INDEX16 && third !== D3DFMT_INDEX32)))
+    ) {
       return D3DERR_INVALIDCALL
     }
-    const elements = readVertexElements(this.memory, elementsPtr)
-    const data: VertexDeclarationData = {
-      ...resourceFields(device.ptr, D3DRTYPE_VERTEXDECLARATION),
-      elements,
-    }
-    const record = this.createTrackedObject<VertexDeclarationData>(
-      "IDirect3DVertexDeclaration9",
-      data
+    const handle = this.om.allocateGpuHandle()
+    this.recorder.recordCreateBuffer(
+      handle,
+      len,
+      (isIdx ? GPU_BUFFER_USAGE_INDEX : GPU_BUFFER_USAGE_VERTEX) |
+        GPU_BUFFER_USAGE_COPY_DST |
+        GPU_BUFFER_USAGE_COPY_SRC
     )
-    device.ownedObjects.add(record.ptr)
-    this.memory.setU32(out, record.ptr)
-    void slot
-    return S_OK
+    const is32 = isIdx && third === D3DFMT_INDEX32
+    const rec = this.createTracked<BufferData>(
+      isIdx ? "IDirect3DIndexBuffer9" : "IDirect3DVertexBuffer9",
+      {
+        devicePtr: d.ptr,
+        resourceType: isIdx ? D3DRTYPE_INDEXBUFFER : D3DRTYPE_VERTEXBUFFER,
+        size: len,
+        usage,
+        pool,
+        fvf: isIdx ? 0 : third,
+        format: isIdx ? third : D3DFMT_VERTEXDATA,
+        indexFormat: is32 ? "uint32" : "uint16",
+        bytesPerIndex: is32 ? 4 : 2,
+        shadow: this.allocator.alloc(len),
+        lock: null,
+      },
+      { handle }
+    )
+    d.owned.add(rec.ptr)
+    return this.setU32(out, rec.ptr)
   }
 
-  private handleCreateShader(
-    device: DeviceData,
+  private createShader(
+    d: DeviceData,
     slot: number,
     stage: "vertex" | "pixel",
-    bytecodePtr: number,
-    outPtr: number
+    ptr: number,
+    out: number
   ): number {
-    if (outPtr === 0) {
-      return D3DERR_INVALIDCALL
-    }
-    const measured = measureD3D9ShaderBytecode(this.memory, bytecodePtr)
-    if (!measured) {
-      this.recordStub(
-        "IDirect3DDevice9",
-        slot,
-        stage === "vertex" ? "CreateVertexShader" : "CreatePixelShader",
-        "shader bytecode did not terminate with END token within limit"
-      )
-      return D3DERR_INVALIDCALL
-    }
-    const key = shaderKeyOf(measured.bytes)
-    const source = this.resolveShaderSource(stage, key, measured.bytes)
-    const data: ShaderData = {
-      ...resourceFields(
-        device.ptr,
-        stage === "vertex" ? D3DRTYPE_VERTEXSHADER : D3DRTYPE_PIXELSHADER
-      ),
-      stage,
-      key,
-      bytecode: measured.bytes,
-      source,
-      moduleRecorded: false,
-    }
-    const interfaceName = stage === "vertex" ? "IDirect3DVertexShader9" : "IDirect3DPixelShader9"
-    const record = this.createTrackedObject<ShaderData>(interfaceName, data)
-    device.ownedObjects.add(record.ptr)
-    if (source) {
-      this.recordShaderModule(record, source)
-    } else {
-      this.logOnce(
-        `unresolved:${stage}:${key}`,
-        `${stage} shader ${key.slice(0, 12)} has no registered WGSL conversion (draws will skip)`
-      )
-    }
-    this.memory.setU32(outPtr, record.ptr)
-    return S_OK
-  }
-
-  private recordShaderModule(
-    record: D3D9ObjectRecord<ShaderData>,
-    source: D3D9ShaderStageSource
-  ): void {
-    if (record.data.moduleRecorded) {
-      return
-    }
-    const bytes = new TextEncoder().encode(source.wgsl)
-    const payload = this.arena.write(bytes)
-    this.recorder.recordCreateShaderModule(
-      record.handle,
-      payload.offset,
-      payload.length,
-      GPU_SPACE_ARENA
-    )
-    record.data.moduleRecorded = true
-    this.syncObjectMetadata(record)
-  }
-
-  private handleCreateQuery(
-    device: DeviceData,
-    slot: number,
-    arg: (index: number) => number
-  ): number {
-    const queryType = arg(0)
-    const out = arg(1)
     if (out === 0) {
       return D3DERR_INVALIDCALL
     }
-    const data: QueryData = {
-      ...resourceFields(device.ptr, 0),
-      queryType,
-      issueCount: 0,
-      beginCount: 0,
+    const m = measureD3D9ShaderBytecode(this.memory, ptr)
+    if (!m) {
+      return this.dStub(
+        slot,
+        stage === "vertex" ? "CreateVertexShader" : "CreatePixelShader",
+        "shader bytecode missing END",
+        D3DERR_INVALIDCALL
+      )
     }
-    const record = this.createTrackedObject<QueryData>("IDirect3DQuery9", data)
-    device.ownedObjects.add(record.ptr)
-    this.memory.setU32(out, record.ptr)
-    void slot
-    return S_OK
-  }
-
-  private uploadFloatConstants(
-    device: DeviceData,
-    stage: "vertex" | "pixel",
-    start: number,
-    dataPtr: number,
-    count: number
-  ): number {
-    const max = stage === "vertex" ? D3D9_MAX_VERTEX_SHADER_CONST : D3D9_MAX_PIXEL_SHADER_CONST
-    if (count === 0) {
-      return S_OK
-    }
-    if (dataPtr === 0 || start >= max) {
-      return D3DERR_INVALIDCALL
-    }
-    const actualCount = Math.min(count, max - start)
-    const bytes = this.memory.readBytes(dataPtr, actualCount * 16)
-    const floats = new Float32Array(bytes.buffer, bytes.byteOffset, actualCount * 4)
-    const shadow = stage === "vertex" ? device.shadows.vsFloat : device.shadows.psFloat
-    shadow.set(floats, start * 4)
-    const payload = this.arena.write(bytes)
-    const handle =
-      stage === "vertex" ? device.constantBuffers.vsFloat : device.constantBuffers.psFloat
-    this.recorder.recordWriteBuffer(
-      handle,
-      start * 16,
-      payload.offset,
-      payload.length,
-      GPU_SPACE_ARENA
+    const key = shaderKeyOf(m.bytes)
+    const source = this.resolveShader(stage, key, m.bytes)
+    const rec = this.createTracked<ShaderData>(
+      stage === "vertex" ? "IDirect3DVertexShader9" : "IDirect3DPixelShader9",
+      {
+        devicePtr: d.ptr,
+        resourceType:
+          stage === "vertex" ? D3DRTYPE_VERTEXSHADER : D3DRTYPE_PIXELSHADER,
+        stage,
+        key,
+        bytecode: m.bytes,
+        source,
+        moduleRecorded: false,
+      }
     )
-    return S_OK
+    d.owned.add(rec.ptr)
+    if (source) {
+      this.recordShaderMod(rec, source)
+    }
+    return this.setU32(out, rec.ptr)
   }
 
-  private uploadBoolConstants(
-    device: DeviceData,
-    stage: "vertex" | "pixel",
-    start: number,
-    dataPtr: number,
-    count: number
-  ): number {
-    if (count === 0) {
-      return S_OK
-    }
-    if (dataPtr === 0 || start >= D3D9_MAX_BOOL_CONST) {
-      return D3DERR_INVALIDCALL
-    }
-    const actualCount = Math.min(count, D3D9_MAX_BOOL_CONST - start)
-    const packed = new Uint8Array(actualCount * 16)
-    const view = new DataView(packed.buffer)
-    const shadow = stage === "vertex" ? device.shadows.vsBool : device.shadows.psBool
-    for (let index = 0; index < actualCount; index += 1) {
-      const value = this.memory.u32(dataPtr + index * 4) !== 0 ? 1 : 0
-      view.setUint32(index * 16, value, true)
-      shadow[(start + index) * 4] = value
-    }
-    const payload = this.arena.write(packed)
-    const handle =
-      stage === "vertex" ? device.constantBuffers.vsBool : device.constantBuffers.psBool
-    this.recorder.recordWriteBuffer(
-      handle,
-      start * 16,
-      payload.offset,
-      payload.length,
-      GPU_SPACE_ARENA
-    )
-    return S_OK
-  }
-
-  private uploadIntConstants(
-    device: DeviceData,
-    stage: "vertex" | "pixel",
-    start: number,
-    dataPtr: number,
-    count: number
-  ): number {
-    if (count === 0) {
-      return S_OK
-    }
-    if (dataPtr === 0 || start >= D3D9_MAX_INT_CONST) {
-      return D3DERR_INVALIDCALL
-    }
-    const actualCount = Math.min(count, D3D9_MAX_INT_CONST - start)
-    const bytes = this.memory.readBytes(dataPtr, actualCount * 16)
-    const values = new Int32Array(bytes.buffer, bytes.byteOffset, actualCount * 4)
-    const shadow = stage === "vertex" ? device.shadows.vsInt : device.shadows.psInt
-    shadow.set(values, start * 4)
-    const payload = this.arena.write(bytes)
-    const handle = stage === "vertex" ? device.constantBuffers.vsInt : device.constantBuffers.psInt
-    this.recorder.recordWriteBuffer(
-      handle,
-      start * 16,
-      payload.offset,
-      payload.length,
-      GPU_SPACE_ARENA
-    )
-    return S_OK
-  }
-
-  private downloadFloatConstants(
-    device: DeviceData,
-    stage: "vertex" | "pixel",
-    start: number,
-    dataPtr: number,
-    count: number
-  ): number {
-    const max = stage === "vertex" ? D3D9_MAX_VERTEX_SHADER_CONST : D3D9_MAX_PIXEL_SHADER_CONST
-    if (count === 0) {
-      return S_OK
-    }
-    if (dataPtr === 0 || start >= max) {
-      return D3DERR_INVALIDCALL
-    }
-    const actualCount = Math.min(count, max - start)
-    const shadow = stage === "vertex" ? device.shadows.vsFloat : device.shadows.psFloat
-    const slice = shadow.subarray(start * 4, (start + actualCount) * 4)
-    this.memory.writeBytes(
-      dataPtr,
-      new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength)
-    )
-    return S_OK
-  }
-
-  private downloadBoolConstants(
-    device: DeviceData,
-    stage: "vertex" | "pixel",
-    start: number,
-    dataPtr: number,
-    count: number
-  ): number {
-    if (count === 0) {
-      return S_OK
-    }
-    if (dataPtr === 0 || start >= D3D9_MAX_BOOL_CONST) {
-      return D3DERR_INVALIDCALL
-    }
-    const actualCount = Math.min(count, D3D9_MAX_BOOL_CONST - start)
-    const shadow = stage === "vertex" ? device.shadows.vsBool : device.shadows.psBool
-    for (let index = 0; index < actualCount; index += 1) {
-      this.memory.setU32(dataPtr + index * 4, shadow[(start + index) * 4] !== 0 ? 1 : 0)
-    }
-    return S_OK
-  }
-
-  private downloadIntConstants(
-    device: DeviceData,
-    stage: "vertex" | "pixel",
-    start: number,
-    dataPtr: number,
-    count: number
-  ): number {
-    if (count === 0) {
-      return S_OK
-    }
-    if (dataPtr === 0 || start >= D3D9_MAX_INT_CONST) {
-      return D3DERR_INVALIDCALL
-    }
-    const actualCount = Math.min(count, D3D9_MAX_INT_CONST - start)
-    const shadow = stage === "vertex" ? device.shadows.vsInt : device.shadows.psInt
-    const slice = shadow.subarray(start * 4, (start + actualCount) * 4)
-    this.memory.writeBytes(
-      dataPtr,
-      new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength)
-    )
-    return S_OK
-  }
-
-  private ensureSamplerHandle(device: DeviceData, stage: number): number {
-    const states = device.samplerStates.get(stage)
-    const { descriptor, key } = buildSamplerDescriptor(states ?? new Map())
-    const cached = device.samplerCache.get(key)
-    if (cached !== undefined) {
-      return cached
-    }
-    const handle = this.om.allocateGpuHandle()
-    const payload = this.arena.write(encodeGpuDescriptor(descriptor satisfies GpuSamplerDesc))
-    this.recorder.recordCreateSampler(handle, payload.offset, payload.length, GPU_SPACE_ARENA)
-    device.samplerCache.set(key, handle)
-    return handle
-  }
-
-  private registerLocalShaderSource(
-    stage: "vertex" | "pixel",
-    key: string,
-    source: D3D9ShaderStageSource
+  private recordShaderMod(
+    rec: D3D9ObjectRecord<ShaderData>,
+    src: D3D9ShaderStageSource
   ): void {
-    if (stage === "vertex") {
-      this.shaderLibrary.registerVertexShader(key, source)
-    } else {
-      this.shaderLibrary.registerPixelShader(key, source)
-    }
-  }
-
-  private registerSharedShaderSource(
-    stage: "vertex" | "pixel",
-    key: string,
-    source: D3D9ShaderStageSource
-  ): void {
-    if (!this.sharedState) {
+    if (rec.data.moduleRecorded) {
       return
     }
-    try {
-      this.sharedState.registerShaderSource(stage, key, source)
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      this.logOnce(`shared-shader:${stage}:${key}`, `shared WGSL registry: ${message}`)
+    const p = this.arena.write(enc.encode(src.wgsl))
+    this.recorder.recordCreateShaderModule(
+      rec.handle,
+      p.offset,
+      p.length,
+      GPU_SPACE_ARENA
+    )
+    rec.data.moduleRecorded = true
+    this.syncMeta(rec)
+  }
+
+  private transferConst(
+    d: DeviceData,
+    stage: "vertex" | "pixel",
+    kind: "float" | "bool" | "int",
+    start: number,
+    ptr: number,
+    count: number,
+    upload: boolean
+  ): number {
+    const vs = stage === "vertex"
+    const sh = d.shadows
+    const cb = d.meta.constantBuffers
+    const [arr, dsOff, bufH, max] =
+      kind === "bool"
+        ? vs
+          ? ([
+              sh.vsBool,
+              D3D9_DS.vsBool,
+              cb.vsBool,
+              D3D9_MAX_BOOL_CONST,
+            ] as const)
+          : ([
+              sh.psBool,
+              D3D9_DS.psBool,
+              cb.psBool,
+              D3D9_MAX_BOOL_CONST,
+            ] as const)
+        : kind === "float"
+          ? vs
+            ? ([
+                sh.vsFloat,
+                D3D9_DS.vsFloat,
+                cb.vsFloat,
+                D3D9_MAX_VERTEX_SHADER_CONST,
+              ] as const)
+            : ([
+                sh.psFloat,
+                D3D9_DS.psFloat,
+                cb.psFloat,
+                D3D9_MAX_PIXEL_SHADER_CONST,
+              ] as const)
+          : vs
+            ? ([sh.vsInt, D3D9_DS.vsInt, cb.vsInt, D3D9_MAX_INT_CONST] as const)
+            : ([sh.psInt, D3D9_DS.psInt, cb.psInt, D3D9_MAX_INT_CONST] as const)
+    if (count === 0) {
+      return S_OK
+    }
+    if (ptr === 0 || start >= max) {
+      return D3DERR_INVALIDCALL
+    }
+    const n = Math.min(count, max - start)
+    if (kind === "bool") {
+      if (!upload) {
+        for (let i = 0; i < n; i += 1) {
+          this.memory.setU32(ptr + i * 4, arr[(start + i) * 4] !== 0 ? 1 : 0)
+        }
+        return S_OK
+      }
+      const packed = new Uint8Array(n * 16)
+      const view = new DataView(packed.buffer)
+      for (let i = 0; i < n; i += 1) {
+        const v = this.memory.u32(ptr + i * 4) !== 0 ? 1 : 0
+        view.setUint32(i * 16, v, true)
+        arr[(start + i) * 4] = v
+      }
+      this.withShared(d, (v) => v.set(arr, dsOff))
+      const p = this.arena.write(packed)
+      this.recorder.recordWriteBuffer(
+        bufH,
+        start * 16,
+        p.offset,
+        p.length,
+        GPU_SPACE_ARENA
+      )
+      return S_OK
+    }
+    if (!upload) {
+      const sl = arr.subarray(start * 4, (start + n) * 4)
+      this.memory.writeBytes(
+        ptr,
+        new Uint8Array(sl.buffer, sl.byteOffset, sl.byteLength)
+      )
+      return S_OK
+    }
+    const bytes = this.memory.readBytes(ptr, n * 16)
+    arr.set(
+      kind === "float"
+        ? new Float32Array(bytes.buffer, bytes.byteOffset, n * 4)
+        : new Int32Array(bytes.buffer, bytes.byteOffset, n * 4),
+      start * 4
+    )
+    this.withShared(d, (v) =>
+      v.set(new Int32Array(arr.buffer, arr.byteOffset, arr.length), dsOff)
+    )
+    const p = this.arena.write(bytes)
+    this.recorder.recordWriteBuffer(
+      bufH,
+      start * 16,
+      p.offset,
+      p.length,
+      GPU_SPACE_ARENA
+    )
+    return S_OK
+  }
+
+  private ensureSampler(d: DeviceData, stage: number): number {
+    const { descriptor, key } = buildSamplerDescriptor(
+      d.samplerStates.get(stage) ?? new Map()
+    )
+    const hit = d.samplerCache.get(key)
+    if (hit !== undefined) {
+      return hit
+    }
+    const h = this.om.allocateGpuHandle()
+    const p = this.arena.write(
+      encodeGpuDescriptor(descriptor satisfies GpuSamplerDesc)
+    )
+    this.recorder.recordCreateSampler(h, p.offset, p.length, GPU_SPACE_ARENA)
+    d.samplerCache.set(key, h)
+    return h
+  }
+
+  private regLocalShader(
+    stage: "vertex" | "pixel",
+    key: string,
+    src: D3D9ShaderStageSource
+  ): void {
+    if (stage === "vertex") {
+      this.shaderLibrary.registerVertexShader(key, src)
+    } else {
+      this.shaderLibrary.registerPixelShader(key, src)
     }
   }
 
-  private resolveShaderSource(
+  private resolveShader(
     stage: "vertex" | "pixel",
     key: string,
-    bytecode?: Uint8Array
+    bc?: Uint8Array
   ): D3D9ShaderStageSource | null {
     const local =
       stage === "vertex"
-        ? this.shaderLibrary.resolveVertexShader(key, bytecode)
-        : this.shaderLibrary.resolvePixelShader(key, bytecode)
+        ? this.shaderLibrary.resolveVertexShader(key, bc)
+        : this.shaderLibrary.resolvePixelShader(key, bc)
     if (local) {
-      this.registerSharedShaderSource(stage, key, local)
+      try {
+        this.sharedState?.registerShaderSource(stage, key, local)
+      } catch {
+        // ignore
+      }
       return local
     }
-    const sharedSource = this.sharedState?.findShaderSource(stage, key) ?? null
-    if (sharedSource) {
-      this.registerLocalShaderSource(stage, key, sharedSource)
-      return sharedSource
+    const sh = this.sharedState?.findShaderSource(stage, key) ?? null
+    if (sh) {
+      this.regLocalShader(stage, key, sh)
     }
-    return null
+    return sh
   }
 
-  private ensureShaderSource(record: D3D9ObjectRecord<ShaderData>): D3D9ShaderStageSource | null {
-    if (record.data.source) {
-      this.recordShaderModule(record, record.data.source)
-      return record.data.source
+  private ensureShader(
+    rec: D3D9ObjectRecord<ShaderData>
+  ): D3D9ShaderStageSource | null {
+    const src =
+      rec.data.source ??
+      this.resolveShader(rec.data.stage, rec.data.key, rec.data.bytecode)
+    if (src) {
+      if (!rec.data.source) {
+        rec.data.source = src
+        this.syncMeta(rec)
+      }
+      this.recordShaderMod(rec, src)
     }
-    const resolved = this.resolveShaderSource(
-      record.data.stage,
-      record.data.key,
-      record.data.bytecode
-    )
-    if (resolved) {
-      record.data.source = resolved
-      this.syncObjectMetadata(record)
-      this.recordShaderModule(record, resolved)
+    return src
+  }
+
+  private expandFan(
+    d: DeviceData,
+    primCount: number,
+    indexed: boolean,
+    idxPtr: number,
+    idxFmt: "uint16" | "uint32"
+  ): number {
+    const out = new Uint32Array(Math.max(0, primCount * 3))
+    if (indexed) {
+      const is32 = idxFmt === "uint32"
+      const v = new DataView(
+        this.memory.readBytes(idxPtr, (primCount + 2) * (is32 ? 4 : 2)).buffer
+      )
+      function rd(k: number): number {
+        return is32 ? v.getUint32(k * 4, true) : v.getUint16(k * 2, true)
+      }
+      const i0 = rd(0)
+      for (let i = 1; i <= primCount; i += 1) {
+        out[(i - 1) * 3] = i0
+        out[(i - 1) * 3 + 1] = rd(i)
+        out[(i - 1) * 3 + 2] = rd(i + 1)
+      }
+    } else {
+      for (let i = 1; i <= primCount; i += 1) {
+        out[(i - 1) * 3] = 0
+        out[(i - 1) * 3 + 1] = i
+        out[(i - 1) * 3 + 2] = i + 1
+      }
     }
-    return resolved
+    const h = this.ensureScratch(d, true, Math.max(4, out.byteLength))
+    this.writeBytesBuf(h, new Uint8Array(out.buffer))
+    return h
+  }
+
+  private recordDrawUP(
+    d: DeviceData,
+    slot: number,
+    method: string,
+    indexed: boolean,
+    arg: (i: number) => number
+  ): number {
+    const [primType, primCount, vPtr, stride, iPtr] = [
+      arg(0),
+      indexed ? arg(3) : arg(1),
+      indexed ? arg(6) : arg(2),
+      indexed ? arg(7) : arg(3),
+      indexed ? arg(4) : 0,
+    ]
+    if (vPtr === 0 || (indexed && iPtr === 0)) {
+      return this.dStub(slot, method, `${method}: null ptr`)
+    }
+    const fmt: "uint16" | "uint32" =
+      indexed && arg(5) === D3DFMT_INDEX32 ? "uint32" : "uint16"
+    if (
+      stride <= 0 ||
+      (indexed && arg(5) !== D3DFMT_INDEX16 && arg(5) !== D3DFMT_INDEX32)
+    ) {
+      return D3DERR_INVALIDCALL
+    }
+    const vc = indexed ? arg(2) : vertexCountFor(primType, primCount)
+    if (vc <= 0 || primCount <= 0) {
+      return S_OK
+    }
+    const vh = this.ensureScratch(d, false, vc * stride)
+    this.uploadMemBuf(vh, 0, vPtr, vc * stride)
+    let upIndex:
+      | { readonly handle: number; readonly format: "uint16" | "uint32" }
+      | undefined
+    if (primType === D3DPRIM_TRIANGLEFAN) {
+      upIndex = {
+        handle: this.expandFan(d, primCount, indexed, iPtr, fmt),
+        format: "uint32",
+      }
+    } else if (indexed) {
+      const ibLen =
+        indexCountFor(primType, primCount) * (fmt === "uint32" ? 4 : 2)
+      const ih = this.ensureScratch(d, true, Math.max(4, ibLen))
+      this.uploadMemBuf(ih, 0, iPtr, ibLen)
+      upIndex = { handle: ih, format: fmt }
+    }
+    return this.recordDraw(d, slot, method, {
+      indexed: indexed || primType === D3DPRIM_TRIANGLEFAN,
+      primitiveType: primType,
+      primitiveCount: primCount,
+      startVertex: 0,
+      baseVertexIndex: 0,
+      upVertex: { handle: vh, stride },
+      upIndex,
+    })
   }
 
   private recordDraw(
-    device: DeviceData,
+    d: DeviceData,
     slot: number,
-    methodName: string,
+    method: string,
     params: {
       readonly indexed: boolean
       readonly primitiveType: number
@@ -3429,893 +2351,754 @@ export class D3D9Shim {
       readonly baseVertexIndex?: number
       readonly startIndex?: number
       readonly primitiveCount: number
+      readonly upVertex?: { readonly handle: number; readonly stride: number }
+      readonly upIndex?: {
+        readonly handle: number
+        readonly format: "uint16" | "uint32"
+      }
     }
   ): number {
+    const isFan = params.primitiveType === D3DPRIM_TRIANGLEFAN
     const topology = primitiveTopologyOf(params.primitiveType)
     if (!topology) {
-      this.recordStub(
-        "IDirect3DDevice9",
+      return this.dStub(
         slot,
-        methodName,
-        params.primitiveType === D3DPRIM_TRIANGLEFAN
-          ? "D3DPRIM_TRIANGLEFAN unsupported (WebGPU has no triangle-fan topology)"
-          : `unsupported primitive type ${params.primitiveType}`
+        method,
+        `unsupported prim ${params.primitiveType}`
       )
-      return S_OK
     }
-    const vsRecord = this.om.lookup<ShaderData>(device.vertexShader)
-    const psRecord = this.om.lookup<ShaderData>(device.pixelShader)
-    if (!vsRecord || !psRecord) {
-      this.recordStub(
-        "IDirect3DDevice9",
-        slot,
-        methodName,
-        "draw skipped: vertex or pixel shader is not bound"
+    const vsRec = this.om.lookup<ShaderData>(d.vertexShader)
+    const psRec = this.om.lookup<ShaderData>(d.pixelShader)
+    if (!vsRec || !psRec) {
+      return this.dStub(slot, method, "draw skipped: shader unbound")
+    }
+    const vsSrc = this.ensureShader(vsRec)
+    const psSrc = this.ensureShader(psRec)
+    const program =
+      vsSrc && psSrc
+        ? this.shaderLibrary.resolveProgram(
+            vsRec.data.key,
+            psRec.data.key,
+            vsSrc,
+            psSrc
+          )
+        : null
+    if (!vsSrc || !psSrc || !program) {
+      return this.dStub(slot, method, "draw skipped: shader WGSL unavailable")
+    }
+    const decl = this.om.lookup<VDeclData>(d.vertexDeclaration)
+    const elements = decl
+      ? decl.data.elements
+      : d.fvf !== 0
+        ? fvfElements(d.fvf)
+        : []
+    const ibRec =
+      params.indexed && !params.upIndex
+        ? this.om.lookup<BufferData>(d.indices)
+        : undefined
+    if (params.indexed && !params.upIndex && !ibRec) {
+      return this.dStub(slot, method, "draw skipped: no IB bound")
+    }
+    let drawIdx = params.indexed
+    let idxH = params.upIndex?.handle ?? ibRec?.handle ?? 0
+    let idxFmt: "uint16" | "uint32" | null =
+      params.upIndex?.format ?? ibRec?.data.indexFormat ?? null
+    let idxCount = indexCountFor(params.primitiveType, params.primitiveCount)
+    let firstIdx = params.startIndex ?? 0
+    let baseVertex = params.baseVertexIndex ?? 0
+    if (isFan && !params.upIndex) {
+      const ibPtr = ibRec
+        ? ibRec.data.shadow +
+          (params.startIndex ?? 0) * ibRec.data.bytesPerIndex
+        : 0
+      idxH = this.expandFan(
+        d,
+        params.primitiveCount,
+        params.indexed,
+        ibPtr,
+        ibRec?.data.indexFormat ?? "uint16"
       )
-      return S_OK
-    }
-    const vsSource = this.ensureShaderSource(vsRecord)
-    const psSource = this.ensureShaderSource(psRecord)
-    if (!vsSource || !psSource) {
-      this.recordStub(
-        "IDirect3DDevice9",
-        slot,
-        methodName,
-        "draw skipped: shader WGSL conversion not available"
-      )
-      return S_OK
-    }
-    const program = this.shaderLibrary.resolveProgram(
-      vsRecord.data.key,
-      psRecord.data.key,
-      vsSource,
-      psSource
-    )
-    if (!program) {
-      this.recordStub(
-        "IDirect3DDevice9",
-        slot,
-        methodName,
-        "draw skipped: shader program linkage unavailable"
-      )
-      return S_OK
-    }
-    const declarationRecord = this.om.lookup<VertexDeclarationData>(device.vertexDeclaration)
-    const elements = declarationRecord?.data.elements ?? []
-    if (!declarationRecord && device.fvf !== 0) {
-      this.recordStub(
-        "IDirect3DDevice9",
-        slot,
-        methodName,
-        "draw skipped: FVF path not implemented (bind a vertex declaration)"
-      )
-      return S_OK
-    }
-    let indexBufferRecord: D3D9ObjectRecord<IndexBufferData> | undefined
-    if (params.indexed) {
-      indexBufferRecord = this.om.lookup<IndexBufferData>(device.indices)
-      if (!indexBufferRecord) {
-        this.recordStub("IDirect3DDevice9", slot, methodName, "draw skipped: no index buffer bound")
-        return S_OK
+      if (!params.indexed) {
+        baseVertex = params.startVertex ?? 0
       }
+      idxFmt = "uint32"
+      drawIdx = true
+      idxCount = params.primitiveCount * 3
+      firstIdx = 0
+    }
+    const target = this.targetRef(
+      d.renderTargets.get(0) ?? d.meta.backBufferPtr,
+      true
+    )
+    const depth = this.targetRef(d.depthStencil, false)
+    const streams = params.upVertex ? new Map(d.streams) : d.streams
+    if (params.upVertex) {
+      streams.set(0, { vbPtr: 0, offset: 0, stride: params.upVertex.stride })
     }
     const built = buildPipelineDescriptor({
+      colorFormat: target ? webgpuFormatOf(target.format) : null,
+      depthFormat: depth ? webgpuFormatOf(depth.format) : null,
       topology,
       program,
-      vertexModuleHandle: vsRecord.handle,
-      fragmentModuleHandle: psRecord.handle,
-      vertexEntryPoint: vsSource.entryPoint ?? "main",
-      fragmentEntryPoint: psSource.entryPoint ?? "main",
+      vertexModuleHandle: vsRec.handle,
+      fragmentModuleHandle: psRec.handle,
+      vertexEntryPoint: vsSrc.entryPoint ?? "main",
+      fragmentEntryPoint: psSrc.entryPoint ?? "main",
       elements,
-      streams: device.streams,
-      renderStates: device.renderStates,
-      indexFormat: indexBufferRecord?.data.indexFormat ?? null,
+      streams,
+      renderStates: d.renderStates,
+      indexFormat: idxFmt,
     })
-    for (const warning of built.warnings) {
-      this.logOnce(`pipeline-warning:${warning}`, `pipeline warning: ${warning}`)
-    }
-    let pipelineHandle = device.pipelineCache.get(built.key)
-    if (pipelineHandle === undefined) {
-      pipelineHandle = this.om.allocateGpuHandle()
-      const payload = this.arena.write(encodeGpuDescriptor(built.descriptor))
+    let pipeH = d.pipelineCache.get(built.key)
+    if (pipeH === undefined) {
+      pipeH = this.om.allocateGpuHandle()
+      const p = this.arena.write(encodeGpuDescriptor(built.descriptor))
       this.recorder.recordCreateRenderPipeline(
-        pipelineHandle,
-        payload.offset,
-        payload.length,
+        pipeH,
+        p.offset,
+        p.length,
         GPU_SPACE_ARENA
       )
-      device.pipelineCache.set(built.key, pipelineHandle)
+      d.pipelineCache.set(built.key, pipeH)
     }
-    const bindGroupRequests = buildBindGroupRequests({
-      pipelineHandle,
-      program,
-      constantBuffers: device.constantBuffers,
-      constantBufferSizes: device.constantBufferSizes,
-      resolveSamplerHandle: (stage) => this.ensureSamplerHandle(device, stage),
-      resolveTextureHandle: (stage) => {
-        const texturePtr = device.textures[stage] ?? 0
-        if (texturePtr === 0) {
-          return null
-        }
-        const textureRecord = this.om.lookup(texturePtr)
-        if (!textureRecord) {
-          return null
-        }
-        if (textureRecord.interfaceName === "IDirect3DTexture9") {
-          return { handle: textureRecord.handle, dimension: "2d" }
-        }
-        return { handle: textureRecord.handle, dimension: "2d" }
-      },
-      fallbackTextureHandle: device.dummyTextureHandle,
-    })
     const bindGroups: Array<{ index: number; handle: number }> = []
-    for (const request of bindGroupRequests) {
-      let bindGroupHandle = device.bindGroupCache.get(request.cacheKey)
-      if (bindGroupHandle === undefined) {
-        bindGroupHandle = this.om.allocateGpuHandle()
-        const descriptor: GpuBindGroupDesc = request.descriptor
-        const payload = this.arena.write(encodeGpuDescriptor(descriptor))
+    for (const r of buildBindGroupRequests({
+      pipelineHandle: pipeH,
+      program,
+      constantBuffers: d.meta.constantBuffers,
+      constantBufferSizes: d.meta.constantBufferSizes,
+      resolveSamplerHandle: (s) => this.ensureSampler(d, s),
+      resolveTextureHandle: (s) => {
+        const ptr = d.textures[s] ?? 0
+        const o = ptr !== 0 ? this.om.lookup(ptr) : undefined
+        return o ? { handle: o.handle, dimension: "2d" } : null
+      },
+      fallbackTextureHandle: d.meta.dummyTextureHandle,
+    })) {
+      let bgH = d.bindGroupCache.get(r.cacheKey)
+      if (bgH === undefined) {
+        bgH = this.om.allocateGpuHandle()
+        const p = this.arena.write(encodeGpuDescriptor(r.descriptor))
         this.recorder.recordCreateBindGroup(
-          bindGroupHandle,
-          payload.offset,
-          payload.length,
+          bgH,
+          p.offset,
+          p.length,
           GPU_SPACE_ARENA
         )
-        device.bindGroupCache.set(request.cacheKey, bindGroupHandle)
+        d.bindGroupCache.set(r.cacheKey, bgH)
       }
-      bindGroups.push({ index: request.group, handle: bindGroupHandle })
+      bindGroups.push({ index: r.group, handle: bgH })
     }
-    const vertexBuffers: Array<{ slot: number; handle: number; offset: number }> = []
-    for (const [stream, binding] of [...device.streams.entries()].sort((a, b) => a[0] - b[0])) {
-      const vbRecord = this.om.lookup(binding.vbPtr)
-      if (!vbRecord) {
-        continue
+    const vertexBuffers: Array<{
+      slot: number
+      handle: number
+      offset: number
+    }> = []
+    if (params.upVertex) {
+      vertexBuffers.push({ slot: 0, handle: params.upVertex.handle, offset: 0 })
+    } else {
+      for (const [s, b] of [...d.streams.entries()].sort(
+        (a, c) => a[0] - c[0]
+      )) {
+        const vb = this.om.lookup(b.vbPtr)
+        if (vb) {
+          vertexBuffers.push({ slot: s, handle: vb.handle, offset: b.offset })
+        }
       }
-      vertexBuffers.push({ slot: stream, handle: vbRecord.handle, offset: binding.offset })
     }
-    const draw = params.indexed
-      ? {
-          kind: "indexed" as const,
-          indexCount: indexCountFor(params.primitiveType, params.primitiveCount),
-          firstIndex: params.startIndex ?? 0,
-          baseVertex: params.baseVertexIndex ?? 0,
-        }
-      : {
-          kind: "non-indexed" as const,
-          vertexCount: vertexCountFor(params.primitiveType, params.primitiveCount),
-          firstVertex: params.startVertex ?? 0,
-        }
-    const viewport = device.viewport
-    const scissorEnabled = (device.renderStates.get(D3DRS_SCISSORTESTENABLE) ?? 0) !== 0
-    const descriptor: GpuDrawPrimitivesDesc = {
-      pipeline: pipelineHandle,
+    const { viewport: vp, scissorRect: sc } = d
+    const desc: GpuDrawPrimitivesDesc = {
+      pipeline: pipeH,
+      ...(target
+        ? { renderTargets: [{ handle: target.handle, level: target.level }] }
+        : null),
+      depthStencilTarget: depth
+        ? { handle: depth.handle, level: depth.level }
+        : null,
+      ...((d.renderStates.get(52) ?? 0) !== 0
+        ? { stencilReference: d.renderStates.get(57) ?? 0 }
+        : null),
       vertexBuffers,
-      indexBuffer: indexBufferRecord
-        ? {
-            handle: indexBufferRecord.handle,
-            format: indexBufferRecord.data.indexFormat,
-            offset: 0,
-          }
-        : undefined,
+      indexBuffer:
+        drawIdx && idxH !== 0 && idxFmt
+          ? { handle: idxH, format: idxFmt, offset: 0 }
+          : undefined,
       bindGroups,
-      draw,
-      viewport: {
-        x: viewport.x,
-        y: viewport.y,
-        width: viewport.width,
-        height: viewport.height,
-        minDepth: viewport.minZ,
-        maxDepth: viewport.maxZ,
-      },
-      scissor: scissorEnabled
+      draw: drawIdx
         ? {
-            x: device.scissorRect.x1,
-            y: device.scissorRect.y1,
-            width: Math.max(1, device.scissorRect.x2 - device.scissorRect.x1),
-            height: Math.max(1, device.scissorRect.y2 - device.scissorRect.y1),
+            kind: "indexed",
+            indexCount: idxCount,
+            firstIndex: firstIdx,
+            baseVertex,
           }
-        : undefined,
+        : {
+            kind: "non-indexed",
+            vertexCount: vertexCountFor(
+              params.primitiveType,
+              params.primitiveCount
+            ),
+            firstVertex: params.startVertex ?? 0,
+          },
+      viewport: {
+        x: vp.x,
+        y: vp.y,
+        width: vp.width,
+        height: vp.height,
+        minDepth: vp.minZ,
+        maxDepth: vp.maxZ,
+      },
+      scissor:
+        (d.renderStates.get(174) ?? 0) !== 0
+          ? {
+              x: sc.x1,
+              y: sc.y1,
+              width: Math.max(1, sc.x2 - sc.x1),
+              height: Math.max(1, sc.y2 - sc.y1),
+            }
+          : undefined,
     }
-    const payload = this.arena.write(encodeGpuDescriptor(descriptor))
+    const p = this.arena.write(encodeGpuDescriptor(desc))
     this.recorder.recordDrawPrimitives(
-      pipelineHandle,
-      payload.offset,
-      payload.length,
+      pipeH,
+      p.offset,
+      p.length,
       GPU_SPACE_ARENA
     )
     return S_OK
   }
 
   private dispatchSwapChain(
-    record: D3D9ObjectRecord<SwapChainData>,
+    rec: D3D9ObjectRecord<SwapData>,
     slot: number,
-    methodName: string,
-    arg: (index: number) => number
+    method: string,
+    arg: (i: number) => number
   ): number {
-    let device = this.devices.get(record.data.devicePtr)
-    if (!device && this.sharedState && record.data.devicePtr !== 0) {
-      this.om.lookup(record.data.devicePtr)
-      device = this.devices.get(record.data.devicePtr)
+    let d = this.devices.get(rec.data.devicePtr)
+    if (!d && this.sharedState && rec.data.devicePtr !== 0) {
+      this.om.lookup(rec.data.devicePtr)
+      d = this.devices.get(rec.data.devicePtr)
     }
-    if (!device) {
+    if (!d) {
       return D3DERR_INVALIDCALL
     }
-    switch (methodName) {
+    switch (method) {
       case "Present":
-        this.recordDevicePresent(device, device.deviceHandle)
+        this.recordPresent(d)
         return S_OK
-      case "GetFrontBufferData":
-        this.recordStub(
-          "IDirect3DSwapChain9",
-          slot,
-          methodName,
-          "front-buffer readback not implemented"
-        )
-        return E_NOTIMPL
-      case "GetBackBuffer": {
-        const out = arg(2)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
+      case "GetBackBuffer":
+        return arg(2) === 0
+          ? D3DERR_INVALIDCALL
+          : this.outPtr(arg(2), d.meta.backBufferPtr)
+      case "GetDevice":
+        return this.outPtr(arg(0), d.ptr)
+      case "GetPresentParameters":
+        if (arg(0) !== 0) {
+          writePresentParameters(this.memory, arg(0), d.meta.present)
         }
-        this.memory.setU32(out, device.backBufferPtr)
-        this.om.addRef(device.backBufferPtr)
         return S_OK
-      }
-      case "GetRasterStatus": {
-        const out = arg(0)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        writeRasterStatus(this.memory, out, true, 0)
-        return S_OK
-      }
-      case "GetDisplayMode": {
-        const out = arg(0)
-        if (out !== 0) {
-          writeDisplayMode(this.memory, out, {
-            width: device.present.backBufferWidth,
-            height: device.present.backBufferHeight,
+      case "GetDisplayMode":
+        if (arg(0) !== 0) {
+          writeDisplayMode(this.memory, arg(0), {
+            width: d.meta.present.backBufferWidth,
+            height: d.meta.present.backBufferHeight,
             refreshRate: this.refreshRate,
-            format: device.present.backBufferFormat,
+            format: d.meta.present.backBufferFormat,
           })
         }
         return S_OK
-      }
-      case "GetDevice": {
-        const out = arg(0)
-        if (out !== 0) {
-          this.memory.setU32(out, device.ptr)
-          this.om.addRef(device.ptr)
-        }
-        return S_OK
-      }
-      case "GetPresentParameters": {
-        const out = arg(0)
-        if (out !== 0) {
-          writePresentParameters(this.memory, out, device.present)
-        }
-        return S_OK
-      }
       default:
-        this.recordStub("IDirect3DSwapChain9", slot, methodName, "unexpected swapchain method")
-        return E_NOTIMPL
+        return this.stub("IDirect3DSwapChain9", slot, method, "not implemented")
     }
   }
 
   private dispatchTexture(
-    record: D3D9ObjectRecord<TextureData>,
+    rec: D3D9ObjectRecord<TextureData>,
     slot: number,
-    methodName: string,
-    arg: (index: number) => number
+    method: string,
+    arg: (i: number) => number
   ): number {
-    const core = this.dispatchResourceCore(record, slot, methodName, arg, 0)
+    const core = this.dispatchResource(rec, method, arg)
     if (core !== undefined) {
       return core
     }
-    const data = record.data
-    switch (methodName) {
-      case "SetLOD": {
-        const previous = data.lod
-        data.lod = arg(0)
-        this.syncObjectMetadata(record)
-        return previous
-      }
-      case "GetLOD":
-        return data.lod
+    const d = rec.data
+    switch (method) {
       case "GetLevelCount":
-        return data.levels
-      case "SetAutoGenFilterType": {
-        const previous = data.autoGenFilterType
-        data.autoGenFilterType = arg(0)
-        this.syncObjectMetadata(record)
-        return previous
-      }
+        return d.levels
+      case "SetLOD":
+      case "GetLOD":
+        return d.levels
+      case "SetAutoGenFilterType":
       case "GetAutoGenFilterType":
-        return data.autoGenFilterType
+        return 2
       case "GenerateMipSubLevels":
-        this.logOnce(
-          "mipgen",
-          "GenerateMipSubLevels is a no-op; upload mip levels via LockRect(level)"
-        )
-        return 0
-      case "GetLevelDesc": {
-        const level = arg(0)
-        const out = arg(1)
-        if (level >= data.levels || out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        const width = Math.max(1, data.width >> level)
-        const height = Math.max(1, data.height >> level)
-        writeSurfaceDesc(this.memory, out, {
-          format: data.format,
-          type: D3DRTYPE_SURFACE,
-          usage: data.usage,
-          pool: data.pool,
-          multiSampleType: 0,
-          multiSampleQuality: 0,
-          width,
-          height,
-        })
-        return S_OK
-      }
-      case "GetSurfaceLevel": {
-        const level = arg(0)
-        const out = arg(1)
-        if (level >= data.levels || out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        const surface = this.getOrCreateTextureSurface(record, level)
-        this.memory.setU32(out, surface.ptr)
-        this.om.addRef(surface.ptr)
-        return S_OK
-      }
-      case "LockRect": {
-        const level = arg(0)
-        if (level !== 0) {
-          return D3DERR_INVALIDCALL
-        }
-        const surface = this.getOrCreateTextureSurface(record, 0)
-        // Texture9::LockRect(Level, pLockedRect, pRect, Flags)
-        return this.lockSurface(surface, arg(1), arg(2), arg(3))
-      }
-      case "UnlockRect": {
-        const level = arg(0)
-        if (level !== 0) {
-          return D3DERR_INVALIDCALL
-        }
-        const surfacePtr = data.surfaces.get(0)
-        if (surfacePtr === undefined) {
-          return D3DERR_INVALIDCALL
-        }
-        const surface = this.om.lookup<SurfaceData>(surfacePtr)
-        return surface ? this.unlockSurface(surface) : D3DERR_INVALIDCALL
-      }
       case "AddDirtyRect":
         return S_OK
-      default:
-        this.recordStub("IDirect3DTexture9", slot, methodName, "unexpected texture method")
-        return E_NOTIMPL
-    }
-  }
-
-  private dispatchOtherTexture(
-    record: D3D9ObjectRecord,
-    slot: number,
-    methodName: string,
-    arg: (index: number) => number
-  ): number {
-    const core = this.dispatchResourceCore(record, slot, methodName, arg, 0)
-    if (core !== undefined) {
-      return core
-    }
-    this.recordStub(
-      record.interfaceName,
-      slot,
-      methodName,
-      "cube/volume texture objects not implemented"
-    )
-    return E_NOTIMPL
-  }
-
-  private getOrCreateTextureSurface(
-    texture: D3D9ObjectRecord<TextureData>,
-    level: number
-  ): D3D9ObjectRecord<SurfaceData> {
-    const existingPtr = texture.data.surfaces.get(level)
-    if (existingPtr !== undefined) {
-      const existing = this.om.lookup<SurfaceData>(existingPtr)
-      if (existing) {
-        return existing
+      case "GetLevelDesc": {
+        const lvl = arg(0)
+        return lvl >= d.levels
+          ? D3DERR_INVALIDCALL
+          : this.reqPtr(arg(1), () =>
+              writeU32s(this.memory, arg(1), [
+                d.format,
+                D3DRTYPE_SURFACE,
+                d.usage,
+                d.pool,
+                0,
+                0,
+                Math.max(1, d.width >> lvl),
+                Math.max(1, d.height >> lvl),
+              ])
+            )
       }
-    }
-    if (this.sharedState) {
-      const sharedSurfacePtr = this.sharedState.lookupTextureSurface(texture.handle, level)
-      if (sharedSurfacePtr !== null) {
-        const existing = this.om.lookup<SurfaceData>(sharedSurfacePtr)
-        if (existing) {
-          texture.data.surfaces.set(level, existing.ptr)
-          return existing
+      case "GetSurfaceLevel":
+        return arg(0) >= d.levels || arg(1) === 0
+          ? D3DERR_INVALIDCALL
+          : this.outPtr(arg(1), this.getTextureSurface(rec, arg(0)).ptr)
+      case "LockRect":
+        return arg(0) >= d.levels
+          ? D3DERR_INVALIDCALL
+          : this.lockSurface(
+              this.getTextureSurface(rec, arg(0)),
+              arg(1),
+              arg(2)
+            )
+      case "UnlockRect": {
+        if (arg(0) >= d.levels) {
+          return D3DERR_INVALIDCALL
         }
+        const ptr = d.surfaces.get(arg(0))
+        const s =
+          ptr !== undefined ? this.om.lookup<SurfaceData>(ptr) : undefined
+        return s ? this.unlockSurface(s) : D3DERR_INVALIDCALL
+      }
+      default:
+        return this.stub("IDirect3DTexture9", slot, method, "unexpected method")
+    }
+  }
+
+  private getTextureSurface(
+    tex: D3D9ObjectRecord<TextureData>,
+    lvl: number
+  ): D3D9ObjectRecord<SurfaceData> {
+    const lp = tex.data.surfaces.get(lvl)
+    const local = lp !== undefined ? this.om.lookup<SurfaceData>(lp) : undefined
+    if (local) {
+      return local
+    }
+    const sp = this.sharedState?.lookupTextureSurface(tex.handle, lvl) ?? null
+    if (sp !== null) {
+      const ex = this.om.lookup<SurfaceData>(sp)
+      if (ex) {
+        tex.data.surfaces.set(lvl, ex.ptr)
+        return ex
       }
     }
-    const device = this.deviceOf(texture)
-    const width = Math.max(1, texture.data.width >> level)
-    const height = Math.max(1, texture.data.height >> level)
-    const surface = this.createSurfaceObject(
-      device,
-      width,
-      height,
-      texture.data.format,
-      texture.data.usage,
-      texture.data.pool,
-      0,
-      0,
-      {
-        texturePtr: texture.ptr,
-        textureHandle: texture.handle,
-        level,
-        ownTexture: false,
-        isBackBuffer: false,
-        containerPtr: texture.ptr,
-      }
-    )
-    texture.data.surfaces.set(level, surface.ptr)
-    this.sharedState?.registerTextureSurface(texture.handle, level, surface.ptr)
-    this.syncObjectMetadata(texture)
-    return surface
+    const s = this.createSurface(this.deviceOf(tex), {
+      width: Math.max(1, tex.data.width >> lvl),
+      height: Math.max(1, tex.data.height >> lvl),
+      format: tex.data.format,
+      usage: tex.data.usage,
+      pool: tex.data.pool,
+      textureHandle: tex.handle,
+      level: lvl,
+      containerPtr: tex.ptr,
+    })
+    tex.data.surfaces.set(lvl, s.ptr)
+    this.sharedState?.registerTextureSurface(tex.handle, lvl, s.ptr)
+    this.syncMeta(tex)
+    return s
   }
 
   private dispatchSurface(
-    record: D3D9ObjectRecord<SurfaceData>,
+    rec: D3D9ObjectRecord<SurfaceData>,
     slot: number,
-    methodName: string,
-    arg: (index: number) => number
+    method: string,
+    arg: (i: number) => number
   ): number {
-    const core = this.dispatchResourceCore(record, slot, methodName, arg, 0)
+    const core = this.dispatchResource(rec, method, arg)
     if (core !== undefined) {
       return core
     }
-    const surface = record.data
-    switch (methodName) {
-      case "GetContainer": {
-        const out = arg(1)
-        if (out !== 0) {
-          this.memory.setU32(out, surface.containerPtr)
-          if (surface.containerPtr !== 0) {
-            this.om.addRef(surface.containerPtr)
-          }
-        }
-        return S_OK
-      }
-      case "GetDesc": {
-        const out = arg(0)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        writeSurfaceDesc(this.memory, out, {
-          format: surface.format,
-          type: surface.resourceType,
-          usage: surface.usage,
-          pool: surface.pool,
-          multiSampleType: surface.multiSampleType,
-          multiSampleQuality: surface.multiSampleQuality,
-          width: surface.width,
-          height: surface.height,
-        })
-        return S_OK
-      }
-      case "LockRect":
-        // Surface9::LockRect(pLockedRect, pRect, Flags)
-        return this.lockSurface(record, arg(0), arg(1), arg(2))
-      case "UnlockRect":
-        return this.unlockSurface(record)
-      case "GetDC":
-      case "ReleaseDC":
-        this.recordStub(
-          "IDirect3DSurface9",
-          slot,
-          methodName,
-          "GDI DC surface access not implemented"
+    const s = rec.data
+    switch (method) {
+      case "GetContainer":
+        return this.outPtr(arg(1), s.containerPtr)
+      case "GetDesc":
+        return this.reqPtr(arg(0), () =>
+          writeU32s(this.memory, arg(0), [
+            s.format,
+            s.resourceType,
+            s.usage,
+            s.pool,
+            0,
+            0,
+            s.width,
+            s.height,
+          ])
         )
-        return E_NOTIMPL
+      case "LockRect":
+        return this.lockSurface(rec, arg(0), arg(1))
+      case "UnlockRect":
+        return this.unlockSurface(rec)
       default:
-        this.recordStub("IDirect3DSurface9", slot, methodName, "unexpected surface method")
-        return E_NOTIMPL
+        return this.stub("IDirect3DSurface9", slot, method, "not implemented")
     }
-  }
-
-  private ensureSurfaceShadow(surface: SurfaceData): number {
-    if (surface.shadow === 0) {
-      const size = Math.max(1, surface.shadowSize)
-      surface.shadow = this.allocator.alloc(size)
-      this.memory.writeBytes(surface.shadow, new Uint8Array(size))
-    }
-    return surface.shadow
   }
 
   private lockSurface(
-    record: D3D9ObjectRecord<SurfaceData>,
+    rec: D3D9ObjectRecord<SurfaceData>,
     lockedRectPtr: number,
-    rectPtr: number,
-    flags: number
+    rectPtr: number
   ): number {
-    const surface = record.data
-    if (lockedRectPtr === 0) {
+    const s = rec.data
+    if (lockedRectPtr === 0 || s.lock) {
       return D3DERR_INVALIDCALL
     }
-    if (surface.lock) {
-      return D3DERR_INVALIDCALL
-    }
-    let x = 0
-    let y = 0
-    let width = surface.width
-    let height = surface.height
+    let [x, y, w, h] = [0, 0, s.width, s.height]
     if (rectPtr !== 0) {
-      const rect = readRect(this.memory, rectPtr)
-      const x1 = Math.max(0, Math.min(surface.width, rect.x1))
-      const y1 = Math.max(0, Math.min(surface.height, rect.y1))
-      const x2 = Math.max(x1, Math.min(surface.width, rect.x2))
-      const y2 = Math.max(y1, Math.min(surface.height, rect.y2))
-      x = x1
-      y = y1
-      width = x2 - x1
-      height = y2 - y1
+      const r = readRect(this.memory, rectPtr)
+      x = Math.max(0, Math.min(s.width, r.x1))
+      y = Math.max(0, Math.min(s.height, r.y1))
+      w = Math.max(x, Math.min(s.width, r.x2)) - x
+      h = Math.max(y, Math.min(s.height, r.y2)) - y
     }
-    if (width <= 0 || height <= 0) {
+    if (w <= 0 || h <= 0) {
       return D3DERR_INVALIDCALL
     }
-    const shadow = this.ensureSurfaceShadow(surface)
-    const pitch = surfacePitch(surface.format, surface.width)
-    const bpp = formatInfo(surface.format)?.bytesPerPixel ?? 4
-    const bits = (shadow + y * pitch + Math.floor(x * bpp)) >>> 0
-    surface.lock = { x, y, width, height, pitch, flags }
+    if (s.shadow === 0) {
+      const sz = Math.max(1, s.shadowSize)
+      s.shadow = this.allocator.alloc(sz)
+      this.memory.writeBytes(s.shadow, new Uint8Array(sz))
+    }
+    const info = formatInfo(s.format)
+    const pitch = surfacePitch(s.format, s.width)
+    const blk =
+      info?.blockBytes !== undefined && info.blockWidth && info.blockHeight
+    const bits =
+      (s.shadow +
+        (blk
+          ? Math.floor(y / info.blockHeight) * pitch +
+            Math.floor(x / info.blockWidth) * info.blockBytes
+          : y * pitch + x * (info?.bytesPerPixel ?? 4))) >>>
+      0
+    s.lock = { x, y, width: w, height: h, pitch }
     writeLockedRect(this.memory, lockedRectPtr, pitch, bits)
-    this.syncObjectMetadata(record)
+    this.syncMeta(rec)
     return S_OK
   }
 
-  private unlockSurface(record: D3D9ObjectRecord<SurfaceData>): number {
-    const surface = record.data
-    const lock = surface.lock
+  private uploadMemBuf(
+    handle: number,
+    dstOff: number,
+    srcPtr: number,
+    len: number
+  ): void {
+    if (len <= 0) {
+      return
+    }
+    if (isSab(this.memory.buffer) && len > CHUNK) {
+      this.recorder.recordWriteBuffer(
+        handle,
+        dstOff,
+        srcPtr,
+        len,
+        GPU_SPACE_WASM_MEMORY
+      )
+      return
+    }
+    for (let o = 0; o < len; o += CHUNK) {
+      const p = this.arena.write(
+        this.memory.readBytes(srcPtr + o, Math.min(CHUNK, len - o))
+      )
+      this.recorder.recordWriteBuffer(
+        handle,
+        dstOff + o,
+        p.offset,
+        p.length,
+        GPU_SPACE_ARENA
+      )
+    }
+  }
+
+  private ensureScratch(d: DeviceData, isIdx: boolean, len: number): number {
+    const cur = isIdx ? d.upIb : d.upVb
+    if (cur !== 0 && (isIdx ? d.upIbSz : d.upVbSz) >= len) {
+      return cur
+    }
+    const h = this.om.allocateGpuHandle()
+    const sz = Math.max(4, len)
+    this.recorder.recordCreateBuffer(
+      h,
+      sz,
+      (isIdx ? GPU_BUFFER_USAGE_INDEX : GPU_BUFFER_USAGE_VERTEX) |
+        GPU_BUFFER_USAGE_COPY_DST |
+        GPU_BUFFER_USAGE_COPY_SRC
+    )
+    if (isIdx) {
+      d.upIb = h
+      d.upIbSz = sz
+    } else {
+      d.upVb = h
+      d.upVbSz = sz
+    }
+    return h
+  }
+
+  private writeBytesBuf(handle: number, bytes: Uint8Array): void {
+    for (let o = 0; o < bytes.byteLength; o += CHUNK) {
+      const p = this.arena.write(
+        bytes.subarray(o, Math.min(bytes.byteLength, o + CHUNK))
+      )
+      this.recorder.recordWriteBuffer(
+        handle,
+        o,
+        p.offset,
+        p.length,
+        GPU_SPACE_ARENA
+      )
+    }
+  }
+
+  private unlockSurface(rec: D3D9ObjectRecord<SurfaceData>): number {
+    const s = rec.data
+    const lock = s.lock
     if (!lock) {
       return D3DERR_INVALIDCALL
     }
-    surface.lock = null
-    this.syncObjectMetadata(record)
-    if (surface.textureHandle !== 0 && surface.level === 0 && surface.format !== 0) {
-      const info = formatInfo(surface.format)
-      const bpp = info?.bytesPerPixel ?? 4
-      if (bpp !== 4 || info?.blockBytes) {
-        this.logOnce(
-          `texfmt:${surface.format}`,
-          `surface upload for format ${info?.name ?? surface.format} is not wired to writeTexture (4-byte formats only)`
-        )
-        return S_OK
-      }
-      const pitch = surfacePitch(surface.format, surface.width)
-      const rowBytes = lock.width * 4
-      const packed = new Uint8Array(rowBytes * lock.height)
-      const shadowBase = surface.shadow
-      for (let row = 0; row < lock.height; row += 1) {
-        const src = shadowBase + (lock.y + row) * pitch + lock.x * 4
-        packed.set(this.memory.readBytes(src, rowBytes), row * rowBytes)
-      }
-      const payload = this.arena.write(packed)
+    s.lock = null
+    this.syncMeta(rec)
+    if (s.textureHandle === 0) {
+      return S_OK
+    }
+    const info = formatInfo(s.format)
+    const blk =
+      info?.blockBytes !== undefined && info.blockWidth && info.blockHeight
+    const pitch = surfacePitch(s.format, s.width)
+    const rowB = blk
+      ? Math.max(1, Math.ceil(lock.width / info.blockWidth)) * info.blockBytes
+      : lock.width * (info?.bytesPerPixel ?? 4)
+    const rows = blk
+      ? Math.max(1, Math.ceil(lock.height / info.blockHeight))
+      : lock.height
+    const full =
+      lock.x === 0 &&
+      lock.y === 0 &&
+      lock.width === s.width &&
+      lock.height === s.height
+    const total = rowB * rows
+    if (full && pitch === rowB && isSab(this.memory.buffer) && total > CHUNK) {
       this.recorder.recordWriteTexture(
-        surface.textureHandle,
-        payload.offset,
-        payload.length,
-        lock.x,
-        lock.y,
-        lock.width,
-        lock.height,
-        GPU_SPACE_ARENA
+        s.textureHandle,
+        s.shadow,
+        total,
+        0,
+        0,
+        s.width,
+        s.height,
+        GPU_SPACE_WASM_MEMORY,
+        s.level
       )
-    } else if (surface.isBackBuffer) {
-      this.logOnce(
-        "backbuffer-lock",
-        "backbuffer LockRect returns a CPU shadow (readback of rendered pixels pending)"
+      return S_OK
+    }
+    const packed = new Uint8Array(total)
+    const sx = blk
+      ? Math.floor(lock.x / info.blockWidth) * info.blockBytes
+      : lock.x * (info?.bytesPerPixel ?? 4)
+    const sy = blk
+      ? Math.floor(lock.y / info.blockHeight) * pitch
+      : lock.y * pitch
+    for (let r = 0; r < rows; r += 1) {
+      packed.set(
+        this.memory.readBytes(s.shadow + sy + r * pitch + sx, rowB),
+        r * rowB
+      )
+    }
+    const rpc = Math.max(1, Math.floor(CHUNK / Math.max(1, rowB)))
+    for (let r = 0; r < rows; r += rpc) {
+      const cr = Math.min(rpc, rows - r)
+      const p = this.arena.write(packed.subarray(r * rowB, (r + cr) * rowB))
+      const y = blk ? lock.y + r * info.blockHeight : lock.y + r
+      const h = blk
+        ? Math.min(cr * info.blockHeight, lock.y + lock.height - y)
+        : cr
+      this.recorder.recordWriteTexture(
+        s.textureHandle,
+        p.offset,
+        p.length,
+        lock.x,
+        y,
+        lock.width,
+        h,
+        GPU_SPACE_ARENA,
+        s.level
       )
     }
     return S_OK
   }
 
-  private dispatchVertexBuffer(
-    record: D3D9ObjectRecord<VertexBufferData>,
+  private dispatchBuffer(
+    rec: D3D9ObjectRecord<BufferData>,
     slot: number,
-    methodName: string,
-    arg: (index: number) => number
+    method: string,
+    arg: (i: number) => number,
+    isIdx: boolean
   ): number {
-    const core = this.dispatchResourceCore(record, slot, methodName, arg, 0)
+    const core = this.dispatchResource(rec, method, arg)
     if (core !== undefined) {
       return core
     }
-    const data = record.data
-    switch (methodName) {
+    const d = rec.data
+    switch (method) {
       case "Lock": {
-        const offset = arg(0)
-        const requestedSize = arg(1)
-        const out = arg(2)
-        if (data.lock || offset >= data.size) {
+        const off = arg(0)
+        const sz = arg(1) === 0 ? d.size - off : arg(1)
+        if (d.lock || off >= d.size || sz <= 0 || off + sz > d.size) {
           return D3DERR_INVALIDCALL
         }
-        const size = requestedSize === 0 ? data.size - offset : requestedSize
-        if (size <= 0 || offset + size > data.size) {
-          return D3DERR_INVALIDCALL
-        }
-        data.lock = { offset, size }
-        this.syncObjectMetadata(record)
-        if (out !== 0) {
-          this.memory.setU32(out, data.shadow + offset)
-        }
-        return S_OK
+        d.lock = { offset: off, size: sz }
+        this.syncMeta(rec)
+        return this.setU32(arg(2), d.shadow + off)
       }
       case "Unlock": {
-        const lock = data.lock
-        if (!lock) {
+        if (!d.lock) {
           return D3DERR_INVALIDCALL
         }
-        data.lock = null
-        this.syncObjectMetadata(record)
-        const bytes = this.memory.readBytes(data.shadow + lock.offset, lock.size)
-        const payload = this.arena.write(bytes)
-        this.recorder.recordWriteBuffer(
-          record.handle,
+        const lock = d.lock
+        d.lock = null
+        this.syncMeta(rec)
+        this.uploadMemBuf(
+          rec.handle,
           lock.offset,
-          payload.offset,
-          payload.length,
-          GPU_SPACE_ARENA
+          d.shadow + lock.offset,
+          lock.size
         )
         return S_OK
       }
-      case "GetDesc": {
-        const out = arg(0)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        writeVertexBufferDesc(this.memory, out, {
-          format: D3DFMT_VERTEXDATA,
-          type: D3DRTYPE_VERTEXBUFFER,
-          usage: data.usage,
-          pool: data.pool,
-          size: data.size,
-          fvf: data.fvf,
-        })
-        return S_OK
-      }
-      case "UnlockActualSize": {
-        this.recordStub(
-          "IDirect3DVertexBuffer9",
-          slot,
-          methodName,
-          "ToGL-only UnlockActualSize mapped to no-op"
+      case "GetDesc":
+        return this.reqPtr(arg(0), () =>
+          writeU32s(
+            this.memory,
+            arg(0),
+            isIdx
+              ? [d.format, D3DRTYPE_INDEXBUFFER, d.usage, d.pool, d.size]
+              : [
+                  D3DFMT_VERTEXDATA,
+                  D3DRTYPE_VERTEXBUFFER,
+                  d.usage,
+                  d.pool,
+                  d.size,
+                  d.fvf,
+                ]
+          )
         )
-        return S_OK
-      }
+      case "UnlockActualSize":
+        return this.stub(rec.interfaceName, slot, method, "ToGL no-op", S_OK)
       default:
-        this.recordStub(
-          "IDirect3DVertexBuffer9",
-          slot,
-          methodName,
-          "unexpected vertex buffer method"
-        )
-        return E_NOTIMPL
+        return this.stub(rec.interfaceName, slot, method, "unexpected method")
     }
   }
 
-  private dispatchIndexBuffer(
-    record: D3D9ObjectRecord<IndexBufferData>,
-    slot: number,
-    methodName: string,
-    arg: (index: number) => number
+  private writeSizedOut(
+    out: number,
+    sizePtr: number,
+    req: number,
+    write: () => void
   ): number {
-    const core = this.dispatchResourceCore(record, slot, methodName, arg, 0)
-    if (core !== undefined) {
-      return core
+    if (sizePtr === 0) {
+      return D3DERR_INVALIDCALL
     }
-    const data = record.data
-    switch (methodName) {
-      case "Lock": {
-        const offset = arg(0)
-        const requestedSize = arg(1)
-        const out = arg(2)
-        if (data.lock || offset >= data.size) {
-          return D3DERR_INVALIDCALL
-        }
-        const size = requestedSize === 0 ? data.size - offset : requestedSize
-        if (size <= 0 || offset + size > data.size) {
-          return D3DERR_INVALIDCALL
-        }
-        data.lock = { offset, size }
-        this.syncObjectMetadata(record)
-        if (out !== 0) {
-          this.memory.setU32(out, data.shadow + offset)
-        }
-        return S_OK
-      }
-      case "Unlock": {
-        const lock = data.lock
-        if (!lock) {
-          return D3DERR_INVALIDCALL
-        }
-        data.lock = null
-        this.syncObjectMetadata(record)
-        const bytes = this.memory.readBytes(data.shadow + lock.offset, lock.size)
-        const payload = this.arena.write(bytes)
-        this.recorder.recordWriteBuffer(
-          record.handle,
-          lock.offset,
-          payload.offset,
-          payload.length,
-          GPU_SPACE_ARENA
-        )
-        return S_OK
-      }
-      case "GetDesc": {
-        const out = arg(0)
-        if (out === 0) {
-          return D3DERR_INVALIDCALL
-        }
-        writeIndexBufferDesc(this.memory, out, {
-          format: data.format,
-          type: D3DRTYPE_INDEXBUFFER,
-          usage: data.usage,
-          pool: data.pool,
-          size: data.size,
-        })
-        return S_OK
-      }
-      case "UnlockActualSize": {
-        this.recordStub(
-          "IDirect3DIndexBuffer9",
-          slot,
-          methodName,
-          "ToGL-only UnlockActualSize mapped to no-op"
-        )
-        return S_OK
-      }
-      default:
-        this.recordStub("IDirect3DIndexBuffer9", slot, methodName, "unexpected index buffer method")
-        return E_NOTIMPL
+    const cap = out === 0 ? 0 : this.memory.u32(sizePtr) >>> 0
+    this.memory.setU32(sizePtr, req)
+    if (out === 0) {
+      return S_OK
     }
+    if (cap < req) {
+      return D3DERR_MOREDATA
+    }
+    write()
+    return S_OK
   }
 
   private dispatchShader(
-    record: D3D9ObjectRecord<ShaderData>,
+    rec: D3D9ObjectRecord<ShaderData>,
     slot: number,
-    methodName: string,
-    arg: (index: number) => number
+    method: string,
+    arg: (i: number) => number
   ): number {
-    const core = this.dispatchResourceCore(record, slot, methodName, arg, 0)
+    const core = this.dispatchResource(rec, method, arg)
     if (core !== undefined) {
       return core
     }
-    if (methodName === "GetFunction") {
-      const out = arg(0)
-      const sizePtr = arg(1)
-      if (sizePtr === 0) {
-        return D3DERR_INVALIDCALL
-      }
-      const required = record.data.bytecode.byteLength
-      const capacity = out === 0 ? 0 : this.memory.u32(sizePtr) >>> 0
-      if (out === 0) {
-        this.memory.setU32(sizePtr, required)
-        return S_OK
-      }
-      this.memory.setU32(sizePtr, required)
-      if (capacity < required) {
-        return D3DERR_MOREDATA
-      }
-      this.memory.writeBytes(out, record.data.bytecode)
-      return S_OK
-    }
-    this.recordStub(record.interfaceName, slot, methodName, "unexpected shader method")
-    return E_NOTIMPL
+    return method === "GetFunction"
+      ? this.writeSizedOut(arg(0), arg(1), rec.data.bytecode.byteLength, () =>
+          this.memory.writeBytes(arg(0), rec.data.bytecode)
+        )
+      : this.stub(rec.interfaceName, slot, method, "unexpected method")
   }
 
-  private dispatchVertexDeclaration(
-    record: D3D9ObjectRecord<VertexDeclarationData>,
+  private dispatchDecl(
+    rec: D3D9ObjectRecord<VDeclData>,
     slot: number,
-    methodName: string,
-    arg: (index: number) => number
+    method: string,
+    arg: (i: number) => number
   ): number {
-    const core = this.dispatchResourceCore(record, slot, methodName, arg, 0)
+    const core = this.dispatchResource(rec, method, arg)
     if (core !== undefined) {
       return core
     }
-    if (methodName === "GetDeclaration") {
-      const out = arg(0)
-      const sizePtr = arg(1)
-      if (sizePtr === 0) {
-        return D3DERR_INVALIDCALL
-      }
-      const required = (record.data.elements.length + 1) * 8
-      const capacity = out === 0 ? 0 : this.memory.u32(sizePtr) >>> 0
-      this.memory.setU32(sizePtr, required)
-      if (out === 0) {
-        return S_OK
-      }
-      if (capacity < required) {
-        return D3DERR_MOREDATA
-      }
-      for (let index = 0; index < record.data.elements.length; index += 1) {
-        const element = record.data.elements[index]
-        if (element) {
-          writeVertexElement9(this.memory, out + index * 8, element)
+    if (method === "GetDeclaration") {
+      const els = rec.data.elements
+      return this.writeSizedOut(arg(0), arg(1), (els.length + 1) * 8, () => {
+        for (let i = 0; i < els.length; i += 1) {
+          const el = els[i]
+          if (el) {
+            writeVertexElement9(this.memory, arg(0) + i * 8, el)
+          }
         }
-      }
-      writeVertexElement9(this.memory, out + record.data.elements.length * 8, {
-        stream: 0xff,
-        offset: 0,
-        type: D3DDECLTYPE_UNUSED,
-        method: 0,
-        usage: 0,
-        usageIndex: 0,
+        writeVertexElement9(this.memory, arg(0) + els.length * 8, {
+          stream: 0xff,
+          offset: 0,
+          type: D3DDECLTYPE_UNUSED,
+          method: 0,
+          usage: 0,
+          usageIndex: 0,
+        })
       })
-      return S_OK
     }
-    this.recordStub(record.interfaceName, slot, methodName, "unexpected vertex declaration method")
-    return E_NOTIMPL
+    return this.stub(rec.interfaceName, slot, method, "unexpected method")
   }
 
   private dispatchQuery(
-    record: D3D9ObjectRecord<QueryData>,
+    rec: D3D9ObjectRecord<QueryData>,
     slot: number,
-    methodName: string,
-    arg: (index: number) => number
+    method: string,
+    arg: (i: number) => number
   ): number {
-    const core = this.dispatchResourceCore(record, slot, methodName, arg, 0)
+    const core = this.dispatchResource(rec, method, arg)
     if (core !== undefined) {
-      if (methodName === "GetType") {
-        return record.data.queryType
-      }
-      return core
+      return method === "GetType" ? rec.data.queryType : core
     }
-    const data = record.data
-    switch (methodName) {
-      case "GetType":
-        return data.queryType
-      case "GetDataSize": {
-        if (data.queryType === D3DQUERYTYPE_TIMESTAMP) {
-          return 8
-        }
-        return 4
-      }
-      case "Issue": {
-        const flags = arg(0)
-        if ((flags & D3DISSUE_BEGIN) !== 0) {
-          data.beginCount += 1
-        }
-        if ((flags & D3DISSUE_END) !== 0) {
-          data.issueCount += 1
-        }
-        this.syncObjectMetadata(record)
-        return S_OK
-      }
-      case "GetData": {
-        const out = arg(0)
-        const size = arg(1)
-        void (arg(2) & D3DGETDATA_FLUSH)
-        if (out !== 0 && size >= 4) {
-          this.memory.setU32(out, data.queryType === D3DQUERYTYPE_EVENT ? 1 : 0)
-        }
-        this.recordStub(
-          "IDirect3DQuery9",
-          slot,
-          methodName,
-          "query results are immediate synthetic values (occlusion/timestamp async readback pending)"
-        )
-        return S_OK
-      }
-      default:
-        this.recordStub("IDirect3DQuery9", slot, methodName, "unexpected query method")
-        return E_NOTIMPL
+    if (method === "GetDataSize") {
+      return rec.data.queryType === 10 ? 8 : 4
     }
+    if (method === "Issue") {
+      return S_OK
+    }
+    if (method === "GetData") {
+      if (arg(0) !== 0 && arg(1) >= 4) {
+        this.memory.setU32(arg(0), rec.data.queryType === 8 ? 1 : 0)
+      }
+      return this.stub(
+        "IDirect3DQuery9",
+        slot,
+        method,
+        "synthetic query result",
+        S_OK
+      )
+    }
+    return this.stub("IDirect3DQuery9", slot, method, "unexpected method")
   }
-}
-
-export function createD3D9Shim(options: D3D9ShimOptions): D3D9Shim {
-  return new D3D9Shim(options)
 }
 
 export { DEFAULT_D3D9_TRAMPOLINE_BASE }

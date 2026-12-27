@@ -2,11 +2,14 @@ import type { WasmModuleEntry } from "../shared/manifest.ts"
 import { sha256Hex } from "../shared/sha256.ts"
 import type { SharedRuntimeLayout } from "./shared-memory-layout.ts"
 
-/** Minimal AssetFS surface needed by the CP2 wasm loader (sync SAB reads). */
 export interface WasmAssetSource {
   readWasmSync(wasmId: string, offset?: number, length?: number): Uint8Array
   wasmSize(wasmId: string): number
-  readMemoryImageSync?(wasmId: string, offset?: number, length?: number): Uint8Array
+  readMemoryImageSync?(
+    wasmId: string,
+    offset?: number,
+    length?: number
+  ): Uint8Array
   memoryImageSize?(wasmId: string): number
 }
 
@@ -15,9 +18,6 @@ export interface LoadedWasmModule {
   readonly module: WebAssembly.Module
   readonly byteLength: number
   readonly sha256: string
-  readonly readMs: number
-  readonly verifyMs: number
-  readonly compileMs: number
   readonly fromCache: boolean
 }
 
@@ -26,319 +26,187 @@ export interface LoadedMemoryImage {
   readonly bytes: Uint8Array
   readonly offset: number
   readonly sha256: string
-  readonly readMs: number
-  readonly verifyMs: number
 }
 
-export type WasmCompileFunction = (bytes: Uint8Array) => Promise<WebAssembly.Module>
-export type WasmStreamingCompileFunction = (response: Response) => Promise<WebAssembly.Module>
-
-export interface WasmModuleLoaderOptions {
-  /** Overrides the whole compile path (used by tests). */
-  readonly compile?: WasmCompileFunction
-  /** Plain fallback compiler when streaming is preferred/fails. */
-  readonly plainCompile?: WasmCompileFunction
-  /** Injectable WebAssembly.compileStreaming implementation (tests). */
-  readonly streamingCompile?: WasmStreamingCompileFunction
-  /** Injectable streaming Response factory (tests). */
-  readonly createStreamingResponse?: (bytes: Uint8Array) => Response
-  /**
-   * Use WebAssembly.compileStreaming(new Response(bytes)) when supported.
-   * Defaults to WebAssembly.compile since AssetFS returns already-buffered
-   * bytes (SHA-256 verification requires the bytes anyway).
-   */
+export interface WasmCompileOptions {
+  readonly compile?: (bytes: Uint8Array) => Promise<WebAssembly.Module>
+  readonly fallbackCompile?: (bytes: Uint8Array) => Promise<WebAssembly.Module>
+  readonly streamingCompile?: (resp: Response) => Promise<WebAssembly.Module>
   readonly preferStreaming?: boolean
-  /** Fall back to WebAssembly.compile when streaming compilation throws. Default true. */
   readonly fallbackOnStreamingError?: boolean
   readonly onStreamingFallback?: (error: unknown) => void
-  readonly verifyHash?: (bytes: Uint8Array) => Promise<string>
 }
 
 export class WasmIntegrityError extends Error {
   readonly expectedSha256: string
   readonly actualSha256: string
-
-  constructor(message: string, expectedSha256: string, actualSha256: string) {
-    super(message)
+  constructor(msg: string, expectedSha256: string, actualSha256: string) {
+    super(msg)
     this.name = "WasmIntegrityError"
     this.expectedSha256 = expectedSha256
     this.actualSha256 = actualSha256
   }
 }
 
-export class WasmLoaderError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = "WasmLoaderError"
-  }
-}
-
 export async function compileWasmOnce(
   bytes: Uint8Array,
-  options?: {
-    readonly preferStreaming?: boolean
-    readonly compile?: WasmCompileFunction
-    readonly streamingCompile?: WasmStreamingCompileFunction
-    readonly createStreamingResponse?: (bytes: Uint8Array) => Response
-    readonly fallbackCompile?: WasmCompileFunction
-    readonly fallbackOnStreamingError?: boolean
-    readonly onStreamingFallback?: (error: unknown) => void
-  }
+  o?: WasmCompileOptions
 ): Promise<WebAssembly.Module> {
-  if (options?.compile) {
-    return options.compile(bytes)
+  if (o?.compile) {
+    return o.compile(bytes)
   }
-  const streamingCompile =
-    options?.streamingCompile ??
+  const stream =
+    o?.streamingCompile ??
     (typeof WebAssembly.compileStreaming === "function"
       ? WebAssembly.compileStreaming.bind(WebAssembly)
       : undefined)
-  if (
-    options?.preferStreaming === true &&
-    streamingCompile &&
-    (options.createStreamingResponse !== undefined || typeof Response === "function")
-  ) {
+  if (o?.preferStreaming && stream && typeof Response === "function") {
     try {
-      let response: Response
-      if (options.createStreamingResponse) {
-        response = options.createStreamingResponse(bytes)
-      } else {
-        const copy = new Uint8Array(bytes.byteLength)
-        copy.set(bytes)
-        response = new Response(copy, {
+      return await stream(
+        new Response(new Uint8Array(bytes), {
           headers: { "Content-Type": "application/wasm" },
         })
-      }
-      return await streamingCompile(response)
+      )
     } catch (error) {
-      if (options.fallbackOnStreamingError === false) {
+      if (o.fallbackOnStreamingError === false) {
         throw error
       }
-      options.onStreamingFallback?.(error)
+      o.onStreamingFallback?.(error)
     }
   }
-  if (options?.fallbackCompile) {
-    return options.fallbackCompile(bytes)
-  }
-  return WebAssembly.compile(bytes)
+  return (o?.fallbackCompile ?? WebAssembly.compile)(bytes)
 }
 
-/**
- * Fetches wasm blobs through AssetFS's synchronous SAB read path, verifies the
- * manifest size and SHA-256, and compiles each module exactly once. The
- * resulting WebAssembly.Module is cloneable and shared with every Worker.
- */
+function cached<T>(
+  map: Map<string, Promise<T>>,
+  key: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const hit = map.get(key)
+  if (hit) {
+    return hit
+  }
+  const p = fn()
+  map.set(key, p)
+  return p.catch((error: unknown) => {
+    map.delete(key)
+    throw error
+  })
+}
+
 export class WasmModuleLoader {
-  private readonly source: WasmAssetSource
-  private readonly compile: WasmCompileFunction
-  private readonly verifyHash: (bytes: Uint8Array) => Promise<string>
-  private readonly moduleCache = new Map<string, Promise<LoadedWasmModule>>()
-  private readonly imageCache = new Map<string, Promise<LoadedMemoryImage>>()
-  readonly stats = {
-    modulesLoaded: 0,
-    modulesCompiled: 0,
-    moduleCacheHits: 0,
-    memoryImagesLoaded: 0,
-    bytesRead: 0,
+  private readonly src: WasmAssetSource
+  private readonly compile: (b: Uint8Array) => Promise<WebAssembly.Module>
+  private readonly mods = new Map<string, Promise<LoadedWasmModule>>()
+  private readonly imgs = new Map<string, Promise<LoadedMemoryImage>>()
+  readonly stats = { modulesCompiled: 0, memoryImagesLoaded: 0 }
+
+  constructor(src: WasmAssetSource, opts: WasmCompileOptions = {}) {
+    this.src = src
+    this.compile = opts.compile ?? ((b) => compileWasmOnce(b, opts))
   }
 
-  constructor(source: WasmAssetSource, options: WasmModuleLoaderOptions = {}) {
-    this.source = source
-    this.verifyHash = options.verifyHash ?? sha256Hex
-    const preferStreaming = options.preferStreaming === true
-    this.compile =
-      options.compile ??
-      ((bytes) =>
-        compileWasmOnce(bytes, {
-          preferStreaming,
-          streamingCompile: options.streamingCompile,
-          createStreamingResponse: options.createStreamingResponse,
-          fallbackCompile: options.plainCompile,
-          fallbackOnStreamingError: options.fallbackOnStreamingError,
-          onStreamingFallback: options.onStreamingFallback,
-        }))
+  private async verify(
+    lbl: string,
+    size: number,
+    sha: string,
+    read: () => Uint8Array,
+    declared?: number
+  ): Promise<Uint8Array> {
+    if (declared !== undefined && declared !== size) {
+      throw new WasmIntegrityError(`${lbl}: size mismatch`, sha, "")
+    }
+    const bytes = read()
+    if (bytes.byteLength !== size) {
+      throw new WasmIntegrityError(`${lbl}: read size mismatch`, sha, "")
+    }
+    const actual = await sha256Hex(bytes)
+    if (actual !== sha) {
+      throw new WasmIntegrityError(`${lbl}: sha256 mismatch`, sha, actual)
+    }
+    return bytes
   }
 
   loadModule(entry: WasmModuleEntry): Promise<LoadedWasmModule> {
     const key = `${entry.id}:${entry.sha256}`
-    const existing = this.moduleCache.get(key)
-    if (existing) {
-      return existing.then((loaded) => ({ ...loaded, fromCache: true }))
+    const hit = this.mods.get(key)
+    if (hit) {
+      return hit.then((m) => ({ ...m, fromCache: true }))
     }
-    const loadPromise = this.loadModuleUncached(entry)
-    this.moduleCache.set(key, loadPromise)
-    return loadPromise.catch((error: unknown) => {
-      this.moduleCache.delete(key)
-      throw error
+    return cached(this.mods, key, async () => {
+      const bytes = await this.verify(
+        `wasm ${entry.id}`,
+        entry.size,
+        entry.sha256,
+        () => this.src.readWasmSync(entry.id, 0, entry.size),
+        this.src.wasmSize(entry.id)
+      )
+      const module = await this.compile(bytes)
+      this.stats.modulesCompiled += 1
+      return {
+        entry,
+        module,
+        byteLength: bytes.byteLength,
+        sha256: entry.sha256,
+        fromCache: false,
+      }
     })
   }
 
-  private async loadModuleUncached(entry: WasmModuleEntry): Promise<LoadedWasmModule> {
-    const readStarted = performance.now()
-    const declaredSize = this.source.wasmSize(entry.id)
-    if (declaredSize !== entry.size) {
-      throw new WasmIntegrityError(
-        `wasm ${entry.id}: AssetFS size ${declaredSize} != manifest size ${entry.size}`,
-        entry.sha256,
-        ""
-      )
-    }
-    const bytes = this.source.readWasmSync(entry.id, 0, entry.size)
-    const readMs = performance.now() - readStarted
-    if (bytes.byteLength !== entry.size) {
-      throw new WasmIntegrityError(
-        `wasm ${entry.id}: read ${bytes.byteLength} bytes, expected ${entry.size}`,
-        entry.sha256,
-        ""
-      )
-    }
-    this.stats.bytesRead += bytes.byteLength
-    const verifyStarted = performance.now()
-    const actualSha = await this.verifyHash(bytes)
-    const verifyMs = performance.now() - verifyStarted
-    if (actualSha !== entry.sha256) {
-      throw new WasmIntegrityError(
-        `wasm ${entry.id}: sha256 mismatch (expected ${entry.sha256}, got ${actualSha})`,
-        entry.sha256,
-        actualSha
-      )
-    }
-    const compileStarted = performance.now()
-    const module = await this.compile(bytes)
-    const compileMs = performance.now() - compileStarted
-    this.stats.modulesLoaded += 1
-    this.stats.modulesCompiled += 1
-    return {
-      entry,
-      module,
-      byteLength: bytes.byteLength,
-      sha256: actualSha,
-      readMs,
-      verifyMs,
-      compileMs,
-      fromCache: false,
-    }
-  }
-
-  /** Load and verify a HostImageOnce memory image (written once before instantiate). */
   loadMemoryImage(entry: WasmModuleEntry): Promise<LoadedMemoryImage> {
-    const image = entry.memoryImage
-    if (!image) {
-      return Promise.reject(new WasmLoaderError(`wasm ${entry.id} has no memoryImage`))
+    const img = entry.memoryImage
+    const src = this.src
+    if (!img || typeof src.readMemoryImageSync !== "function") {
+      return Promise.reject(new Error(`wasm ${entry.id}: missing memoryImage`))
     }
-    if (!this.source.readMemoryImageSync) {
-      return Promise.reject(
-        new WasmLoaderError(`AssetFS does not provide readMemoryImageSync for ${entry.id}`)
-      )
-    }
-    const key = `${entry.id}:${image.sha256}:${image.offset ?? 0}`
-    const existing = this.imageCache.get(key)
-    if (existing) {
-      return existing
-    }
-    const loadPromise = this.loadMemoryImageUncached(entry)
-    this.imageCache.set(key, loadPromise)
-    return loadPromise.catch((error: unknown) => {
-      this.imageCache.delete(key)
-      throw error
-    })
-  }
-
-  private async loadMemoryImageUncached(entry: WasmModuleEntry): Promise<LoadedMemoryImage> {
-    const image = entry.memoryImage
-    if (!image) {
-      throw new WasmLoaderError(`wasm ${entry.id} has no memoryImage`)
-    }
-    const readStarted = performance.now()
-    if (this.source.memoryImageSize && this.source.memoryImageSize(entry.id) !== image.size) {
-      throw new WasmIntegrityError(
-        `wasm ${entry.id}: memoryImage AssetFS size mismatch`,
-        image.sha256,
-        ""
-      )
-    }
-    const bytes = this.source.readMemoryImageSync?.(entry.id, 0, image.size)
-    if (!bytes) {
-      throw new WasmLoaderError(`AssetFS does not provide readMemoryImageSync for ${entry.id}`)
-    }
-    const readMs = performance.now() - readStarted
-    if (bytes.byteLength !== image.size) {
-      throw new WasmIntegrityError(
-        `wasm ${entry.id}: memoryImage read ${bytes.byteLength} bytes, expected ${image.size}`,
-        image.sha256,
-        ""
-      )
-    }
-    this.stats.bytesRead += bytes.byteLength
-    const verifyStarted = performance.now()
-    const actualSha = await this.verifyHash(bytes)
-    const verifyMs = performance.now() - verifyStarted
-    if (actualSha !== image.sha256) {
-      throw new WasmIntegrityError(
-        `wasm ${entry.id}: memoryImage sha256 mismatch (expected ${image.sha256}, got ${actualSha})`,
-        image.sha256,
-        actualSha
-      )
-    }
-    this.stats.memoryImagesLoaded += 1
-    return {
-      entry,
-      bytes,
-      offset: image.offset ?? 0,
-      sha256: actualSha,
-      readMs,
-      verifyMs,
-    }
+    return cached(
+      this.imgs,
+      `${entry.id}:${img.sha256}:${img.offset ?? 0}`,
+      async () => {
+        const bytes = await this.verify(
+          `wasm ${entry.id} memoryImage`,
+          img.size,
+          img.sha256,
+          () => {
+            if (!src.readMemoryImageSync) {
+              throw new Error(`wasm ${entry.id}: missing memoryImage reader`)
+            }
+            return src.readMemoryImageSync(entry.id, 0, img.size)
+          },
+          this.src.memoryImageSize?.(entry.id)
+        )
+        this.stats.memoryImagesLoaded += 1
+        return { entry, bytes, offset: img.offset ?? 0, sha256: img.sha256 }
+      }
+    )
   }
 }
 
-export interface MemoryImageRange {
-  readonly id: string
-  readonly start: number
-  readonly end: number
-}
-
-/**
- * Writes verified HostImageOnce blobs into shared memory once, checking that
- * each write stays inside the static-image window and never overlaps another.
- */
 export class SharedMemoryImageWriter {
-  private readonly ranges: Array<MemoryImageRange> = []
+  private readonly ranges: Array<{ id: string; start: number; end: number }> =
+    []
   private readonly layout: SharedRuntimeLayout
-
   constructor(layout: SharedRuntimeLayout) {
     this.layout = layout
   }
 
-  write(image: LoadedMemoryImage): MemoryImageRange {
+  write(image: LoadedMemoryImage): void {
     const start = image.offset
     const end = start + image.bytes.byteLength
-    if (!Number.isInteger(start) || start < 0) {
-      throw new Error(`invalid memory image offset: ${start}`)
+    if (
+      !Number.isInteger(start) ||
+      start < 0 ||
+      end > this.layout.staticImageBytes ||
+      end > this.layout.totalBytes
+    ) {
+      throw new Error(`memory image ${image.entry.id} out of bounds`)
     }
-    if (end > this.layout.staticImageBytes) {
-      throw new Error(
-        `memory image ${image.entry.id} [0x${start.toString(16)}, 0x${end.toString(16)}) exceeds static image window [0x0, 0x${this.layout.staticImageBytes.toString(16)})`
-      )
-    }
-    if (end > this.layout.totalBytes) {
-      throw new Error(`memory image ${image.entry.id} exceeds shared memory size`)
-    }
-    for (const range of this.ranges) {
-      if (start < range.end && range.start < end) {
-        throw new Error(
-          `memory image collision: ${image.entry.id} overlaps ${range.id} at [0x${range.start.toString(16)}, 0x${range.end.toString(16)})`
-        )
+    for (const r of this.ranges) {
+      if (start < r.end && r.start < end) {
+        throw new Error(`memory image collision: ${image.entry.id} vs ${r.id}`)
       }
     }
-    const bytes = new Uint8Array(this.layout.buffer)
-    bytes.set(image.bytes, start)
-    const range = { id: image.entry.id, start, end }
-    this.ranges.push(range)
-    return range
-  }
-
-  get writtenRanges(): ReadonlyArray<MemoryImageRange> {
-    return this.ranges
+    new Uint8Array(this.layout.buffer).set(image.bytes, start)
+    this.ranges.push({ id: image.entry.id, start, end })
   }
 }

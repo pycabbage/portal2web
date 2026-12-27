@@ -1,27 +1,13 @@
-import type { AssetManifest, ManifestPriority } from "./manifest"
+import type { AssetManifest } from "./manifest"
 
-/** Fetch scheduling priority: game on-demand reads preempt boot, boot preempts background. */
 export type FetchPriority = "onDemand" | "boot" | "background"
 
-export const PRIORITY_ORDER: ReadonlyArray<FetchPriority> = ["onDemand", "boot", "background"]
-
 export function priorityRank(priority: FetchPriority): number {
-  switch (priority) {
-    case "onDemand":
-      return 0
-    case "boot":
-      return 1
-    case "background":
-      return 2
-  }
+  return priority === "onDemand" ? 0 : priority === "boot" ? 1 : 2
 }
 
 export function isHigherPriority(a: FetchPriority, b: FetchPriority): boolean {
   return priorityRank(a) < priorityRank(b)
-}
-
-export function manifestPriorityToFetchPriority(priority: ManifestPriority): FetchPriority {
-  return priority === "critical" ? "boot" : "background"
 }
 
 export interface ActiveDownloadStats {
@@ -71,7 +57,6 @@ export interface PerfStats {
   readonly width: number
   readonly height: number
   readonly deviceLabel: string | null
-  /** GPU upload path chosen by the Render Worker feature probe (V12 §7.3). */
   readonly uploadMode?: "shared" | "copy" | "n/a"
 }
 
@@ -81,34 +66,19 @@ export interface WorkerInitConfig {
   readonly assetBaseUrl: string
   readonly maxConcurrency?: number
   readonly readTimeoutMs?: number
-  /** Explicit opt-in (`?autorun=1`) to invoke the lifted target entry after wasm boot. */
   readonly autorun?: boolean
 }
 
-// ---- SharedArrayBuffer control block ----
-// Int32 header:
-//   [0] bootState (0 loading, 1 ready, 2 error)
-// Fixed request slots (shared by on-demand completion and sync reads):
-//   state (0 idle, 1 pending, 2 ready, 3 error), errorCode, resultBytes, reserved
-// Followed by a shared byte region used as the sync-read transfer buffer.
-
-export const CONTROL_HEADER_INTS = 8
-export const CONTROL_SLOTS = 64
-export const CONTROL_SLOT_STRIDE = 4
-export const CONTROL_BOOT_STATE_INDEX = 0
+const [HDR_INTS, SLOTS, STRIDE] = [8, 64, 4]
+const DATA_OFF = (HDR_INTS + SLOTS * STRIDE) * 4
 export const SYNC_IO_CHUNK_BYTES = 1024 * 1024
-export const CONTROL_DATA_BYTE_OFFSET =
-  (CONTROL_HEADER_INTS + CONTROL_SLOTS * CONTROL_SLOT_STRIDE) * 4
-export const CONTROL_BUFFER_BYTES = CONTROL_DATA_BYTE_OFFSET + SYNC_IO_CHUNK_BYTES
+const BUF_BYTES = DATA_OFF + SYNC_IO_CHUNK_BYTES
 
 export const BOOT_STATE_LOADING = 0
 export const BOOT_STATE_READY = 1
 export const BOOT_STATE_ERROR = 2
 
-export const REQUEST_STATE_IDLE = 0
-export const REQUEST_STATE_PENDING = 1
-export const REQUEST_STATE_READY = 2
-export const REQUEST_STATE_ERROR = 3
+const [REQ_PENDING, REQ_READY, REQ_ERROR] = [1, 2, 3]
 
 export const READ_ERROR_UNKNOWN_PATH = 1
 export const READ_ERROR_DOWNLOAD_FAILED = 2
@@ -116,7 +86,7 @@ export const READ_ERROR_IO = 3
 export const READ_ERROR_BAD_REQUEST = 4
 
 export function createSharedControlBuffer(): SharedArrayBuffer {
-  return new SharedArrayBuffer(CONTROL_BUFFER_BYTES)
+  return new SharedArrayBuffer(BUF_BYTES)
 }
 
 export type WaitRequestResult =
@@ -129,24 +99,23 @@ export class SharedReadControl {
   readonly dataBytes: Uint8Array
 
   constructor(buffer: SharedArrayBuffer) {
-    if (buffer.byteLength < CONTROL_BUFFER_BYTES) {
+    if (buffer.byteLength < BUF_BYTES) {
       throw new Error("shared control buffer is too small")
     }
-    this.ints = new Int32Array(buffer, 0, CONTROL_HEADER_INTS + CONTROL_SLOTS * CONTROL_SLOT_STRIDE)
-    this.dataBytes = new Uint8Array(buffer, CONTROL_DATA_BYTE_OFFSET, SYNC_IO_CHUNK_BYTES)
+    this.ints = new Int32Array(buffer, 0, HDR_INTS + SLOTS * STRIDE)
+    this.dataBytes = new Uint8Array(buffer, DATA_OFF, SYNC_IO_CHUNK_BYTES)
   }
 
-  private slotOffset(requestId: number): number {
-    const slot = ((requestId % CONTROL_SLOTS) + CONTROL_SLOTS) % CONTROL_SLOTS
-    return CONTROL_HEADER_INTS + slot * CONTROL_SLOT_STRIDE
+  private slotOffset(id: number): number {
+    return HDR_INTS + (((id % SLOTS) + SLOTS) % SLOTS) * STRIDE
   }
 
   beginRequest(requestId: number): number {
-    const offset = this.slotOffset(requestId)
-    Atomics.store(this.ints, offset + 2, 0)
-    Atomics.store(this.ints, offset + 1, 0)
-    Atomics.store(this.ints, offset, REQUEST_STATE_PENDING)
-    return offset
+    const off = this.slotOffset(requestId)
+    Atomics.store(this.ints, off + 2, 0)
+    Atomics.store(this.ints, off + 1, 0)
+    Atomics.store(this.ints, off, REQ_PENDING)
+    return off
   }
 
   completeRequest(
@@ -155,76 +124,57 @@ export class SharedReadControl {
       | { readonly status: "ready"; readonly bytes?: number }
       | { readonly status: "error"; readonly errorCode: number }
   ): void {
-    const offset = this.slotOffset(requestId)
-    if (result.status === "ready") {
-      Atomics.store(this.ints, offset + 2, result.bytes ?? 0)
-      Atomics.store(this.ints, offset + 1, 0)
-      Atomics.store(this.ints, offset, REQUEST_STATE_READY)
-    } else {
-      Atomics.store(this.ints, offset + 2, 0)
-      Atomics.store(this.ints, offset + 1, result.errorCode)
-      Atomics.store(this.ints, offset, REQUEST_STATE_ERROR)
-    }
-    Atomics.notify(this.ints, offset, 1)
+    const off = this.slotOffset(requestId)
+    const ok = result.status === "ready"
+    Atomics.store(this.ints, off + 2, ok ? (result.bytes ?? 0) : 0)
+    Atomics.store(this.ints, off + 1, ok ? 0 : result.errorCode)
+    Atomics.store(this.ints, off, ok ? REQ_READY : REQ_ERROR)
+    Atomics.notify(this.ints, off, 1)
   }
 
   waitRequest(requestId: number, timeoutMs: number): WaitRequestResult {
-    const offset = this.slotOffset(requestId)
-    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : Number.POSITIVE_INFINITY
-    while (true) {
-      const state = Atomics.load(this.ints, offset)
-      if (state === REQUEST_STATE_READY) {
-        return { status: "ready", bytes: Atomics.load(this.ints, offset + 2) }
+    const off = this.slotOffset(requestId)
+    const end = timeoutMs > 0 ? Date.now() + timeoutMs : Infinity
+    for (;;) {
+      const st = Atomics.load(this.ints, off)
+      if (st === REQ_READY) {
+        return { status: "ready", bytes: Atomics.load(this.ints, off + 2) }
       }
-      if (state === REQUEST_STATE_ERROR) {
-        return { status: "error", errorCode: Atomics.load(this.ints, offset + 1) }
+      if (st === REQ_ERROR) {
+        return { status: "error", errorCode: Atomics.load(this.ints, off + 1) }
       }
-      const remaining = deadline === Number.POSITIVE_INFINITY ? 30_000 : deadline - Date.now()
-      if (remaining <= 0) {
+      const rem = end === Infinity ? 30_000 : end - Date.now()
+      if (rem <= 0) {
         return { status: "timeout" }
       }
-      const slice = Math.min(remaining, 30_000)
-      const waited = Atomics.wait(this.ints, offset, REQUEST_STATE_PENDING, slice)
-      if (waited === "timed-out" && Date.now() >= deadline) {
+      const w = Atomics.wait(this.ints, off, REQ_PENDING, Math.min(rem, 30_000))
+      if (w === "timed-out" && Date.now() >= end) {
         return { status: "timeout" }
       }
     }
   }
 
   setBootState(state: number): void {
-    Atomics.store(this.ints, CONTROL_BOOT_STATE_INDEX, state)
-    Atomics.notify(this.ints, CONTROL_BOOT_STATE_INDEX, Number.MAX_SAFE_INTEGER)
+    Atomics.store(this.ints, 0, state)
+    Atomics.notify(this.ints, 0, Number.MAX_SAFE_INTEGER)
   }
 
   getBootState(): number {
-    return Atomics.load(this.ints, CONTROL_BOOT_STATE_INDEX)
+    return Atomics.load(this.ints, 0)
   }
 
   waitForBoot(timeoutMs: number, signal?: AbortSignal): number {
-    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : Number.POSITIVE_INFINITY
-    while (true) {
-      const state = this.getBootState()
-      if (state !== BOOT_STATE_LOADING) {
-        return state
+    const end = timeoutMs > 0 ? Date.now() + timeoutMs : Infinity
+    for (;;) {
+      const st = this.getBootState()
+      const rem = end === Infinity ? 30_000 : end - Date.now()
+      if (st !== BOOT_STATE_LOADING || signal?.aborted || rem <= 0) {
+        return st
       }
-      if (signal?.aborted) {
-        return this.getBootState()
-      }
-      const remaining = deadline === Number.POSITIVE_INFINITY ? 30_000 : deadline - Date.now()
-      if (remaining <= 0) {
-        return this.getBootState()
-      }
-      Atomics.wait(
-        this.ints,
-        CONTROL_BOOT_STATE_INDEX,
-        BOOT_STATE_LOADING,
-        Math.min(remaining, 30_000)
-      )
+      Atomics.wait(this.ints, 0, BOOT_STATE_LOADING, Math.min(rem, 30_000))
     }
   }
 }
-
-// ---- Message protocol ----
 
 export type SyncReadKind = "asset" | "wasm" | "memoryImage"
 
@@ -243,15 +193,17 @@ export type ToGameWorkerMessage =
       readonly config: WorkerInitConfig
       readonly control: SharedArrayBuffer
       readonly assetPort: MessagePort
-      /** SAB GPU command ring shared with the Render Worker (Recorder side). */
       readonly gpuCommands: SharedArrayBuffer
       readonly width: number
       readonly height: number
-      /** SDL2/Steam host shim SAB (event/input/audio/gamepad/clipboard). */
       readonly sdlShared?: SharedArrayBuffer
     }
   | { readonly type: "resize"; readonly width: number; readonly height: number }
-  | { readonly type: "probeAsset"; readonly logicalPath: string; readonly length?: number }
+  | {
+      readonly type: "probeAsset"
+      readonly logicalPath: string
+      readonly length?: number
+    }
   | { readonly type: "probeOnDemand"; readonly length?: number }
   | { readonly type: "destroy" }
 
@@ -262,12 +214,16 @@ export type AssetPortToGameMessage =
       readonly readyShas: ReadonlyArray<string>
     }
   | { readonly type: "objectReady"; readonly sha256: string }
-  | { readonly type: "objectError"; readonly sha256: string; readonly message: string }
+  | {
+      readonly type: "objectError"
+      readonly sha256: string
+      readonly message: string
+    }
   | { readonly type: "bootReady" }
   | { readonly type: "bootError"; readonly message: string }
   | { readonly type: "fatal"; readonly message: string }
 
-export type GamePortToAssetMessage = {
+export interface GamePortToAssetMessage {
   readonly type: "syncRead"
   readonly requestId: number
   readonly kind: SyncReadKind
@@ -304,7 +260,11 @@ export type RenderWorkerToMainMessage =
   | { readonly type: "perf"; readonly perf: PerfStats }
 
 export type GameWorkerToMainMessage =
-  | { readonly type: "state"; readonly state: GameState; readonly message?: string }
+  | {
+      readonly type: "state"
+      readonly state: GameState
+      readonly message?: string
+    }
   | { readonly type: "perf"; readonly perf: PerfStats }
   | { readonly type: "wasmMemory"; readonly memory: WebAssembly.Memory }
   | {

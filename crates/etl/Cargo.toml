@@ -1,0 +1,16 @@
+[package]
+name = "etl"
+version.workspace = true
+edition = "2021"
+
+[[bin]]
+name = "etl"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+crc32fast.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

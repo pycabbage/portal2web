@@ -1,167 +1,126 @@
-export type WasmBufferSource = WebAssembly.Memory | ArrayBuffer | SharedArrayBuffer
+export type WasmBufferSource =
+  | WebAssembly.Memory
+  | ArrayBuffer
+  | SharedArrayBuffer
 
 export interface HostAllocator {
   alloc(size: number): number
   free(ptr: number): void
 }
 
-function isWasmMemory(value: unknown): value is WebAssembly.Memory {
-  return typeof value === "object" && value !== null && "buffer" in value && "grow" in value
-}
+const enc = new TextEncoder()
+const dec = new TextDecoder()
 
-function resolveBuffer(source: WasmBufferSource): ArrayBufferLike {
-  if (isWasmMemory(source)) {
-    return source.buffer
-  }
-  return source
-}
-
-const textEncoder = new TextEncoder()
-const textDecoder = new TextDecoder()
-
-/** A fresh view is created whenever the underlying WebAssembly.Memory grows. */
+/** Refreshable view over WebAssembly.Memory (handles memory.grow). */
 export class WasmMemory {
-  private readonly source: WasmBufferSource
-  private cachedBuffer: ArrayBufferLike | null = null
-  private cachedBytes: Uint8Array | null = null
-  private cachedView: DataView | null = null
+  private readonly src: WasmBufferSource
+  private buf: ArrayBufferLike | null = null
+  private u8a: Uint8Array | null = null
+  private dv: DataView | null = null
 
   constructor(source: WasmBufferSource) {
-    this.source = source
+    this.src = source
   }
 
   get buffer(): ArrayBufferLike {
-    return resolveBuffer(this.source)
+    return "buffer" in this.src ? this.src.buffer : this.src
   }
 
   get byteLength(): number {
     return this.buffer.byteLength
   }
 
-  private refresh(): ArrayBufferLike {
-    const buffer = this.buffer
-    if (buffer !== this.cachedBuffer) {
-      this.cachedBuffer = buffer
-      this.cachedBytes = new Uint8Array(buffer)
-      this.cachedView = new DataView(buffer)
+  private sync(): { b: Uint8Array; v: DataView } {
+    const buf = this.buffer
+    if (buf !== this.buf || !this.u8a || !this.dv) {
+      this.buf = buf
+      this.u8a = new Uint8Array(buf)
+      this.dv = new DataView(buf)
     }
-    return buffer
+    return { b: this.u8a, v: this.dv }
   }
 
   get bytes(): Uint8Array {
-    this.refresh()
-    if (!this.cachedBytes) {
-      throw new Error("wasm memory view is not initialized")
-    }
-    return this.cachedBytes
+    return this.sync().b
   }
 
   get view(): DataView {
-    this.refresh()
-    if (!this.cachedView) {
-      throw new Error("wasm memory view is not initialized")
+    return this.sync().v
+  }
+
+  private at(p: number, sz: number): DataView {
+    if (!Number.isInteger(p) || p < 0 || p + sz > this.byteLength) {
+      throw new RangeError(`wasm OOB: 0x${p.toString(16)} +${sz}`)
     }
-    return this.cachedView
+    return this.view
   }
 
-  private check(ptr: number, size: number): void {
-    if (!Number.isInteger(ptr) || ptr < 0 || ptr + size > this.byteLength) {
-      throw new RangeError(
-        `wasm memory access out of bounds: ptr=0x${ptr.toString(16)} size=${size}`
-      )
-    }
+  u8(p: number): number {
+    return this.at(p, 1).getUint8(p)
   }
 
-  u8(ptr: number): number {
-    this.check(ptr, 1)
-    return this.view.getUint8(ptr)
+  u16(p: number): number {
+    return this.at(p, 2).getUint16(p, true)
   }
 
-  i8(ptr: number): number {
-    this.check(ptr, 1)
-    return this.view.getInt8(ptr)
+  u32(p: number): number {
+    return this.at(p, 4).getUint32(p, true)
   }
 
-  u16(ptr: number): number {
-    this.check(ptr, 2)
-    return this.view.getUint16(ptr, true)
+  i32(p: number): number {
+    return this.at(p, 4).getInt32(p, true)
   }
 
-  i16(ptr: number): number {
-    this.check(ptr, 2)
-    return this.view.getInt16(ptr, true)
+  f32(p: number): number {
+    return this.at(p, 4).getFloat32(p, true)
   }
 
-  u32(ptr: number): number {
-    this.check(ptr, 4)
-    return this.view.getUint32(ptr, true)
+  setU8(p: number, v: number): void {
+    this.at(p, 1).setUint8(p, v & 0xff)
   }
 
-  i32(ptr: number): number {
-    this.check(ptr, 4)
-    return this.view.getInt32(ptr, true)
+  setU16(p: number, v: number): void {
+    this.at(p, 2).setUint16(p, v & 0xff_ff, true)
   }
 
-  f32(ptr: number): number {
-    this.check(ptr, 4)
-    return this.view.getFloat32(ptr, true)
+  setU32(p: number, v: number): void {
+    this.at(p, 4).setUint32(p, v >>> 0, true)
   }
 
-  setU8(ptr: number, value: number): void {
-    this.check(ptr, 1)
-    this.view.setUint8(ptr, value & 0xff)
+  setI32(p: number, v: number): void {
+    this.at(p, 4).setInt32(p, v | 0, true)
   }
 
-  setU16(ptr: number, value: number): void {
-    this.check(ptr, 2)
-    this.view.setUint16(ptr, value & 0xff_ff, true)
+  writeBytes(p: number, b: Uint8Array): void {
+    this.at(p, b.byteLength)
+    this.bytes.set(b, p)
   }
 
-  setU32(ptr: number, value: number): void {
-    this.check(ptr, 4)
-    this.view.setUint32(ptr, value >>> 0, true)
+  readBytes(p: number, len: number): Uint8Array {
+    this.at(p, len)
+    return this.bytes.slice(p, p + len)
   }
 
-  setI32(ptr: number, value: number): void {
-    this.check(ptr, 4)
-    this.view.setInt32(ptr, value | 0, true)
-  }
-
-  writeBytes(ptr: number, bytes: Uint8Array): void {
-    this.check(ptr, bytes.byteLength)
-    this.bytes.set(bytes, ptr)
-  }
-
-  readBytes(ptr: number, length: number): Uint8Array {
-    this.check(ptr, length)
-    return this.bytes.slice(ptr, ptr + length)
-  }
-
-  readCString(ptr: number, maxBytes = 4096): string {
-    if (ptr === 0) {
+  readCString(p: number, max = 4096): string {
+    if (!p) {
       return ""
     }
-    const bytes = this.bytes
-    this.check(ptr, 1)
-    const limit = Math.min(bytes.length, ptr + maxBytes)
-    let end = ptr
-    while (end < limit && bytes[end] !== 0) {
-      end += 1
-    }
-    return textDecoder.decode(bytes.subarray(ptr, end))
+    this.at(p, 1)
+    const s = this.bytes.subarray(p, Math.min(this.byteLength, p + max))
+    const nul = s.indexOf(0)
+    return dec.decode(nul === -1 ? s : s.subarray(0, nul))
   }
 
-  /** Writes a NUL-terminated UTF-8 string and returns the byte count (excluding NUL). */
-  writeCString(ptr: number, value: string, maxBytes = 4096): number {
-    if (ptr === 0) {
+  writeCString(p: number, val: string, max = 4096): number {
+    if (!p) {
       return 0
     }
-    const encoded = textEncoder.encode(value)
-    const length = Math.min(encoded.length, Math.max(0, maxBytes - 1))
-    this.check(ptr, length + 1)
-    this.bytes.set(encoded.subarray(0, length), ptr)
-    this.bytes[ptr + length] = 0
-    return length
+    const b = enc.encode(val)
+    const n = Math.min(b.length, Math.max(0, max - 1))
+    this.at(p, n + 1)
+    this.bytes.set(b.subarray(0, n), p)
+    this.bytes[p + n] = 0
+    return n
   }
 }
 
@@ -170,41 +129,52 @@ export interface BumpAllocator extends HostAllocator {
   reset(): void
 }
 
-/** Host-side bump allocator for tests and fixed scratch buffers. */
 export function createBumpAllocator(
   memory: WasmMemory,
   start: number,
   size: number
 ): BumpAllocator {
-  let offset = start
+  let off = start
   const end = start + size
   const allocations = new Map<number, number>()
   return {
     allocations,
-    alloc(requested: number): number {
-      const alignedSize = (Math.max(1, requested) + 7) & ~7
-      const ptr = (offset + 7) & ~7
-      if (ptr < start || ptr + alignedSize > end || ptr + alignedSize > memory.byteLength) {
-        throw new RangeError("host bump allocator out of memory")
+    alloc(req) {
+      const sz = (Math.max(1, req) + 7) & ~7
+      const ptr = (off + 7) & ~7
+      if (ptr < start || ptr + sz > end || ptr + sz > memory.byteLength) {
+        throw new RangeError("host bump allocator OOM")
       }
-      offset = ptr + alignedSize
-      allocations.set(ptr, requested)
+      off = ptr + sz
+      allocations.set(ptr, req)
       return ptr
     },
-    free(ptr: number): void {
-      allocations.delete(ptr)
+    free: (p) => {
+      allocations.delete(p)
     },
-    reset(): void {
-      offset = start
+    reset: () => {
+      off = start
       allocations.clear()
     },
   }
 }
 
-export function encodeUtf8(value: string): Uint8Array {
-  return textEncoder.encode(value)
+export function encodeUtf8(v: string): Uint8Array {
+  return enc.encode(v)
 }
 
-export function decodeUtf8(bytes: Uint8Array): string {
-  return textDecoder.decode(bytes)
+export function decodeUtf8(b: Uint8Array): string {
+  return dec.decode(b)
+}
+
+export function allocCString(
+  m: WasmMemory,
+  a: HostAllocator,
+  v: string
+): number {
+  const b = enc.encode(v)
+  const p = a.alloc(b.byteLength + 1)
+  m.writeBytes(p, b)
+  m.setU8(p + b.byteLength, 0)
+  return p
 }

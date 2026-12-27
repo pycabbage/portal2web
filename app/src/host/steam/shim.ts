@@ -1,235 +1,217 @@
 import type { HostAllocator, WasmMemory } from "../sdl/memory.ts"
-import { SteamInterfaces } from "./interfaces.ts"
-import type { SteamInterfaceObject, SteamInterfacesOptions } from "./interfaces.ts"
-import { SteamLocalStore } from "./store.ts"
+import { allocCString } from "../sdl/memory.ts"
 
-export const STEAM_SYMBOLS = [
-  "SteamAPI_GetHSteamPipe",
-  "SteamAPI_GetHSteamUser",
-  "SteamAPI_GetSteamInstallPath",
-  "SteamAPI_InitSafe",
-  "SteamAPI_RegisterCallResult",
-  "SteamAPI_RegisterCallback",
-  "SteamAPI_RestartAppIfNecessary",
-  "SteamAPI_RunCallbacks",
-  "SteamAPI_SetMiniDumpComment",
-  "SteamAPI_SetTryCatchCallbacks",
-  "SteamAPI_Shutdown",
-  "SteamAPI_UnregisterCallResult",
-  "SteamAPI_UnregisterCallback",
-  "SteamAPI_UseBreakpadCrashHandler",
-  "SteamAPI_WriteMiniDump",
-  "SteamGameServer_GetHSteamPipe",
-  "SteamGameServer_GetHSteamUser",
-  "SteamGameServer_GetIPCCallCount",
-  "SteamGameServer_RunCallbacks",
-  "SteamGameServer_Shutdown",
-  "SteamInternal_ContextInit",
-  "SteamInternal_CreateInterface",
-  "SteamInternal_FindOrCreateGameServerInterface",
-  "SteamInternal_FindOrCreateUserInterface",
-  "SteamInternal_GameServer_Init",
-] as const
+const IFACE_COUNTS: Readonly<Record<string, number>> = Object.fromEntries(
+  (
+    "SteamClient:37 SteamUser:33 SteamFriends:80 SteamUtils:39 SteamApps:30 " +
+    "SteamUserStats:55 SteamRemoteStorage:59 SteamMatchmaking:38 " +
+    "SteamMatchmakingServers:12 SteamGameServer:45 SteamGameServerStats:12 " +
+    "SteamNetworking:12 SteamScreenshots:9 SteamHTTP:8 SteamUGC:102 " +
+    "SteamInventory:42"
+  )
+    .split(" ")
+    .map((e): [string, number] => [e.split(":")[0], Number(e.split(":")[1])])
+)
 
-export type SteamSymbol = (typeof STEAM_SYMBOLS)[number]
+const TRUE_METHODS = new Set(
+  (
+    "BLoggedOn BIsSubscribedApp BIsSubscribed BIsAppInstalled " +
+    "RequestCurrentStats StoreStats SetAchievement ClearAchievement"
+  ).split(" ")
+)
+
 export type SteamImport = (...args: Array<number>) => number | void
+
+export interface SteamInterfaceSpec {
+  readonly methods?: ReadonlyArray<string>
+  readonly methodCount?: number
+  readonly defaults?: Readonly<Record<string, number>>
+}
 
 export interface SteamShimOptions {
   readonly memory: WasmMemory
   readonly allocator: HostAllocator
-  readonly store?: SteamLocalStore
-  readonly resolveTrampoline?: SteamInterfacesOptions["resolveTrampoline"]
-  readonly onUnknownInterface?: (version: string) => void
+  readonly resolveTrampoline?: (v: string, i: number, m: string) => number
   readonly onRunCallbacks?: () => void
 }
 
-const arg = (args: Array<number>, index: number): number => args[index] ?? 0
+function noop(): void {}
+function ret(v: number): () => number {
+  return () => v
+}
 
-export class SteamShim {
-  private readonly memory: WasmMemory
-  private readonly allocator: HostAllocator
-  private readonly store: SteamLocalStore
-  private readonly contextPtr: number
-  private readonly callbacks = new Set<number>()
-  private readonly callResults = new Map<number, number>()
+/** Host-side ISteam* vtable objects: [vtablePtr, 0]. */
+export class SteamInterfaces {
+  private readonly opts: SteamShimOptions
+  private readonly specs = new Map<string, SteamInterfaceSpec>()
+  private readonly objects = new Map<
+    string,
+    { ptr: number; vtablePtr: number; version: string; methodCount: number }
+  >()
   private readonly strings = new Map<string, number>()
-  private readonly onRunCallbacks?: () => void
-  private initialized = false
-  private gameServerInitialized = false
-  private miniDumpCount = 0
-  private miniDumpComment = ""
-  private breakpadEnabled = false
-  private callbackRuns = 0
-  private lastRestartAppId = 0
-  private tryCatchArgs: ReadonlyArray<number> = []
-  readonly interfaces: SteamInterfaces
-  readonly imports: Record<SteamSymbol, SteamImport>
+  readonly achievements = new Map<string, boolean>()
+  readonly stats = new Map<string, number>()
 
   constructor(options: SteamShimOptions) {
-    this.memory = options.memory
-    this.allocator = options.allocator
-    this.store = options.store ?? new SteamLocalStore()
-    this.onRunCallbacks = options.onRunCallbacks
-    this.contextPtr = options.allocator.alloc(64)
-    for (let offset = 0; offset < 64; offset += 4) {
-      this.memory.setU32(this.contextPtr + offset, 0)
-    }
-    this.interfaces = new SteamInterfaces({
-      memory: options.memory,
-      allocator: options.allocator,
-      store: this.store,
-      resolveTrampoline: options.resolveTrampoline,
-      onUnknownInterface: options.onUnknownInterface,
-    })
-    this.imports = this.createImports()
+    this.opts = options
   }
 
-  private stringPtr(value: string): number {
-    const cached = this.strings.get(value)
-    if (cached !== undefined) {
-      return cached
+  registerSpec(version: string, spec: SteamInterfaceSpec): void {
+    this.specs.set(version, spec)
+  }
+
+  private specFor(version: string): Required<SteamInterfaceSpec> {
+    const s = this.specs.get(version)
+    return {
+      methods: s?.methods ?? [],
+      methodCount:
+        s?.methodCount ?? IFACE_COUNTS[version.replace(/\d+$/, "")] ?? 64,
+      defaults: s?.defaults ?? {},
     }
-    const bytes = new TextEncoder().encode(value)
-    const ptr = this.allocator.alloc(bytes.byteLength + 1)
-    this.memory.writeBytes(ptr, bytes)
-    this.memory.setU8(ptr + bytes.byteLength, 0)
-    this.strings.set(value, ptr)
+  }
+
+  stringPtr(text: string): number {
+    let p = this.strings.get(text)
+    if (p === undefined) {
+      p = allocCString(this.opts.memory, this.opts.allocator, text)
+      this.strings.set(text, p)
+    }
+    return p
+  }
+
+  create(kind: "client" | "user" | "gameServer", version: string): number {
+    if (!version.startsWith("Steam")) {
+      return 0
+    }
+    const key = `${kind}:${version}`
+    const hit = this.objects.get(key)
+    if (hit) {
+      return hit.ptr
+    }
+    const spec = this.specFor(version)
+    const { memory, allocator, resolveTrampoline } = this.opts
+    const vtablePtr = allocator.alloc(spec.methodCount * 4)
+    for (let i = 0; i < spec.methodCount; i += 1) {
+      memory.setU32(
+        vtablePtr + i * 4,
+        resolveTrampoline?.(version, i, spec.methods[i] ?? `method_${i}`) ?? 0
+      )
+    }
+    const ptr = allocator.alloc(8)
+    memory.setU32(ptr, vtablePtr)
+    memory.setU32(ptr + 4, 0)
+    const obj = { ptr, vtablePtr, version, methodCount: spec.methodCount }
+    this.objects.set(key, obj)
+    this.objects.set(`ptr:${ptr}`, obj)
     return ptr
   }
 
-  private readVersion(ptr: number): string {
-    return this.memory.readCString(ptr, 256)
+  lookup(ptr: number) {
+    return this.objects.get(`ptr:${ptr}`)
   }
 
-  isInitialized(): boolean {
-    return this.initialized
+  dispatch(ptr: number, index: number, args: ReadonlyArray<number>): number {
+    const obj = this.lookup(ptr)
+    if (!obj) {
+      return 0
+    }
+    const spec = this.specFor(obj.version)
+    const m = spec.methods[index] ?? `method_${index}`
+    if (m in spec.defaults) {
+      return spec.defaults[m] ?? 0
+    }
+    const { memory } = this.opts
+    const [a0 = 0, a1 = 0] = args
+    const s0 = memory.readCString(a0, 256)
+    if (m === "SetAchievement" || m === "ClearAchievement") {
+      this.achievements.set(s0, m === "SetAchievement")
+      return 1
+    }
+    if (m === "GetAchievement") {
+      if (a1) {
+        memory.setU8(a1, this.achievements.get(s0) ? 1 : 0)
+      }
+      return 1
+    }
+    if (/^SetStat(Int|Float)?$/.test(m)) {
+      this.stats.set(s0, a1)
+      return 1
+    }
+    if (/^GetStat(Int|Float)?$/.test(m)) {
+      if (a1) {
+        memory.setI32(a1, (this.stats.get(s0) ?? 0) | 0)
+      }
+      return 1
+    }
+    if (m === "GetAppID") {
+      return 620
+    }
+    if (m.includes("Language")) {
+      return this.stringPtr("english")
+    }
+    return TRUE_METHODS.has(m) ? 1 : 0
   }
+}
 
-  isGameServerInitialized(): boolean {
-    return this.gameServerInitialized
-  }
+const STATIC_SYMS: ReadonlyArray<readonly [SteamImport, string]> = [
+  [ret(0), "SteamAPI_RestartAppIfNecessary SteamGameServer_GetIPCCallCount"],
+  [
+    ret(1),
+    "SteamAPI_GetHSteamPipe SteamAPI_GetHSteamUser SteamAPI_InitSafe SteamInternal_GameServer_Init",
+  ],
+  [ret(2), "SteamGameServer_GetHSteamPipe SteamGameServer_GetHSteamUser"],
+  [
+    noop,
+    "SteamAPI_SetMiniDumpComment SteamAPI_SetTryCatchCallbacks SteamAPI_Shutdown SteamAPI_UseBreakpadCrashHandler SteamAPI_WriteMiniDump SteamGameServer_RunCallbacks SteamGameServer_Shutdown",
+  ],
+]
 
-  lastAppId(): number {
-    return this.lastRestartAppId
-  }
+export class SteamShim {
+  readonly contextPtr: number
+  readonly callbacks = new Set<number>()
+  readonly callResults = new Map<number, number>()
+  readonly interfaces: SteamInterfaces
+  readonly imports: Record<string, SteamImport>
 
-  callbackCount(): number {
-    return this.callbacks.size
-  }
-
-  callResultCount(): number {
-    return this.callResults.size
-  }
-
-  runCallbackCount(): number {
-    return this.callbackRuns
-  }
-
-  dumpCount(): number {
-    return this.miniDumpCount
-  }
-
-  dumpComment(): string {
-    return this.miniDumpComment
-  }
-
-  isBreakpadEnabled(): boolean {
-    return this.breakpadEnabled
-  }
-
-  lastTryCatchArgs(): ReadonlyArray<number> {
-    return this.tryCatchArgs
-  }
-
-  contextInitPtr(): number {
-    return this.contextPtr
-  }
-
-  interfaceObject(version: string): SteamInterfaceObject | undefined {
-    const ptr = this.interfaces.create("client", version)
-    return ptr === 0 ? undefined : this.interfaces.lookup(ptr)
-  }
-
-  toImportObject(moduleName = "env"): Record<string, Record<string, SteamImport>> {
-    return { [moduleName]: this.imports }
-  }
-
-  private createImports(): Record<SteamSymbol, SteamImport> {
-    return {
-      SteamAPI_GetHSteamPipe: () => 1,
-      SteamAPI_GetHSteamUser: () => 1,
-      SteamAPI_GetSteamInstallPath: () => this.stringPtr("/portal2web"),
-      SteamAPI_InitSafe: () => {
-        this.initialized = true
-        return 1
+  constructor(options: SteamShimOptions) {
+    const { memory, allocator } = options
+    this.contextPtr = allocator.alloc(64)
+    memory.writeBytes(this.contextPtr, new Uint8Array(64))
+    const ifaces = new SteamInterfaces(options)
+    this.interfaces = ifaces
+    function ver(p: number): string {
+      return memory.readCString(p, 256)
+    }
+    const imports: Record<string, SteamImport> = {
+      SteamAPI_GetSteamInstallPath: () => ifaces.stringPtr("/portal2web"),
+      SteamAPI_RegisterCallResult: (a = 0, b = 0) => {
+        this.callResults.set(a, b)
       },
-      SteamAPI_RegisterCallResult: (...x) => {
-        this.callResults.set(arg(x, 0), arg(x, 1))
+      SteamAPI_UnregisterCallResult: (a = 0) => {
+        this.callResults.delete(a)
       },
-      SteamAPI_RegisterCallback: (...x) => {
-        this.callbacks.add(arg(x, 0))
+      SteamAPI_RegisterCallback: (a = 0) => {
+        this.callbacks.add(a)
       },
-      SteamAPI_RestartAppIfNecessary: (...x) => {
-        this.lastRestartAppId = arg(x, 0)
-        return 0
+      SteamAPI_UnregisterCallback: (a = 0) => {
+        this.callbacks.delete(a)
       },
       SteamAPI_RunCallbacks: () => {
-        this.callbackRuns += 1
-        this.onRunCallbacks?.()
+        options.onRunCallbacks?.()
       },
-      SteamAPI_SetMiniDumpComment: (...x) => {
-        this.miniDumpComment = this.memory.readCString(arg(x, 0), 256)
-      },
-      SteamAPI_SetTryCatchCallbacks: (...x) => {
-        this.tryCatchArgs = [arg(x, 0), arg(x, 1), arg(x, 2)]
-      },
-      SteamAPI_Shutdown: () => {
-        this.initialized = false
-      },
-      SteamAPI_UnregisterCallResult: (...x) => {
-        this.callResults.delete(arg(x, 0))
-      },
-      SteamAPI_UnregisterCallback: (...x) => {
-        this.callbacks.delete(arg(x, 0))
-      },
-      SteamAPI_UseBreakpadCrashHandler: (...x) => {
-        this.breakpadEnabled = true
-        void x
-      },
-      SteamAPI_WriteMiniDump: (...x) => {
-        this.miniDumpCount += 1
-        void x
-      },
-      SteamGameServer_GetHSteamPipe: () => 2,
-      SteamGameServer_GetHSteamUser: () => 2,
-      SteamGameServer_GetIPCCallCount: () => 0,
-      SteamGameServer_RunCallbacks: () => {},
-      SteamGameServer_Shutdown: () => {
-        this.gameServerInitialized = false
-      },
-      SteamInternal_ContextInit: (...x) => {
-        const context = arg(x, 0)
-        return context !== 0 ? context : this.contextPtr
-      },
-      SteamInternal_CreateInterface: (...x) => {
-        const version = this.readVersion(arg(x, 0))
-        return version ? this.interfaces.create("client", version) : 0
-      },
-      SteamInternal_FindOrCreateGameServerInterface: (...x) =>
-        this.interfaces.create("gameServer", this.readVersion(arg(x, 1))),
-      SteamInternal_FindOrCreateUserInterface: (...x) =>
-        this.interfaces.create("user", this.readVersion(arg(x, 1))),
-      SteamInternal_GameServer_Init: (...x) => {
-        void x
-        this.gameServerInitialized = true
-        return 1
-      },
+      SteamInternal_ContextInit: (ctx = 0) => ctx || this.contextPtr,
+      SteamInternal_CreateInterface: (vp = 0) =>
+        ver(vp) ? ifaces.create("client", ver(vp)) : 0,
+      SteamInternal_FindOrCreateGameServerInterface: (_u = 0, vp = 0) =>
+        ifaces.create("gameServer", ver(vp)),
+      SteamInternal_FindOrCreateUserInterface: (_u = 0, vp = 0) =>
+        ifaces.create("user", ver(vp)),
     }
+    for (const [fn, names] of STATIC_SYMS) {
+      for (const k of names.split(" ")) {
+        imports[k] = fn
+      }
+    }
+    this.imports = imports
   }
 }
-
-export function createSteamImports(options: SteamShimOptions): Record<SteamSymbol, SteamImport> {
-  return new SteamShim(options).imports
-}
-
-export { STEAM_SYMBOLS as STEAM_API_SYMBOLS }

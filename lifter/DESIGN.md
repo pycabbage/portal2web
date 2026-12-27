@@ -161,6 +161,29 @@ DR-005) while keeping the same toolchain: Rust, `iced-x86` decoder, own IR,
   `{module_id, tp_offset, tdata_ptr, tdata_size, tbss_size, tls_align, tdata_hex}`.
   Unresolved TLS relocs are 0 on libtier0/engine/client/server; `--tls-module-id` and
   `--tls-tp-offset` override defaults.
+- **Multi-ELF linking (M3a)**: `link.rs` adds `LinkInput`, `load_linked` and
+  `lift_linked_program`. Modules load at disjoint bases (auto 64KiB-aligned from
+  `0x01000000` or explicit per-module bases; single-ELF default remains unchanged).
+  A global strong/weak symbol table and per-module relocation pass resolve cross-module
+  `R_386_32`/`PC32`/`GLOB_DAT`/`JMP_SLOT`/`RELATIVE`/TEXTREL plus best-effort
+  `R_386_COPY` to the defining module's loaded address; only host-only UND symbols become
+  globally deduped `env.*` function/data imports. Per-module TLS layouts get module ids
+  and cross-module TLS `DTPMOD32`/`DTPOFF32`/TPOFF/LE/IE relocations resolve to the defining
+  module's TLS block/TP offset. Lifted IR addresses are loaded absolute addresses
+  (`addr_base=0`), so direct/indirect dispatch, `p2w_has_addr`/`p2w_invoke`, and extern-range
+  handling work over one unified function map; functions referenced by relocation slots
+  (vtable/function-pointer data) are auto-included. `.init_array` entries are collected in
+  module then array order and included outside the call graph; `__wasm_call_ctors` is emitted
+  only when constructors are lifted into the combined program (no args/results; saves/restores
+  x86 ESP/EAX, sets `[S-4]=0` cdecl return slot, early-returns when ESP==0; compatible with
+  RuntimeHost's ctor export candidates). For `--data-init host` the CLI writes one combined
+  slice covering all module bases (`memory_image_offset` = lowest base); metadata adds
+  `modules` (path/name/loadBase/imageOffset/imageSize/tlsModuleId/ctors), `symbols`/`symbol_details`,
+  `ctors`, `roots`, `tls_modules`, and `link_mode: "multi-elf"`. CLI:
+  `--link-elf PATH` (repeatable), `--link-base PATH=ADDR`,
+  `--link-tls-module-id PATH=N`, `--root [MODULE:]SYMBOL|0xADDR`. Single-ELF constructors use
+  the same emission only when the whole ctor list lifts trap-free (existing vendor CRT ctors
+  with unsupported x87/cpuid instructions keep legacy single-ELF output).
 - **CLI**: `lift-poc ... --shared-memory --max-memory-pages N --memory-pages N
   --data-init active|host|passive-once --memory-image-out PATH --init-flag-addr ADDR
   --atomics/--no-atomics --strict-atomics --tso-fences --tls-layout --tls-module-id N
@@ -169,11 +192,28 @@ DR-005) while keeping the same toolchain: Rust, `iced-x86` decoder, own IR,
   `atomics`/`atomic_classification`, `tls`, `shared_memory`, `loadBase`,
   `memory_min_pages`/`memory_max_pages`, `data_init`, `memory_image_file`,
   `memory_image_offset`/`memory_image_size`, `func_addr_loaded`, `tso_fences`,
-  `runtime_imports`, `exports` (always lists `p2w_has_addr`/`p2w_invoke`), and scan adds
+  `runtime_imports`, `exports` (always lists `p2w_has_addr`/`p2w_invoke`, plus
+  `__wasm_call_ctors` when constructors are emitted), and scan adds
   `lock_scan` (linear executable-section lock census).
 
 ## Design memos for partially/unimplemented areas
 
+- **Multi-ELF link model limitations**: ELF symbol visibility (`STV_HIDDEN`/`STV_PROTECTED`) is
+  not parsed; strong global definitions win (first module in link order on ties) and weak
+  definitions are overridden by a strong one elsewhere. Versioned symbols are matched by base
+  name (text after `@` stripped); GNU version dependencies are not checked. Unresolved weak
+  UND symbols resolve to 0 (direct PLT calls to an unresolved weak function are not given a
+  synthetic stub and may trap if executed). `R_386_COPY` copies `st_size` bytes from the
+  other module's strong definition into the copy slot, but lazy PLT/runtime symbol lookup is
+  not modeled and `R_386_IRELATIVE`/IFUNC resolvers are not executed. Cross-module TLS
+  resolves `STT_TLS` definitions using the defining module's `module_id`/`tp_offset`;
+  host-only undefined TLS symbols (other than `g_nThreadID`/explicit `--tls-symbol`)
+  fall back to self-module zero offset, and per-thread TLS blocks still need host/runtime
+  initialization as in CP1. Multi-ELF lifting assumes the combined image fits in wasm32
+  linear memory and applies `max_funcs` after roots/ctors; auto bases avoid explicit module
+  ranges but can be non-monotonic around explicit `--link-base` reservations. Single-ELF
+  vendor constructors with unsupported instructions are skipped as a group to keep existing
+  single-ELF lifts trap-free.
 - **x87 (unimplemented, trap stub)**: `fld/fild/fstp/...` currently record a trap
   and stop that path. Planned representation: model ST(0..7) as 8 memory-mapped
   80-bit slots (or 2xi64 + exponent) plus x87 status/control words, with exact
@@ -216,7 +256,7 @@ Reusable harness in `lifter/verify/` (TOML suites in `suites/`, declarative fixt
 - `crates/lifter-verify`: common Rust engine. Reads `verify/suites/*.toml`, compiles
   C/asm fixtures, lifts with `lift-poc`, runs Unicorn 2.1.5 x86-32 oracle (Rust
   bindings), Node/V8 wasm execution, and static ELF analysis via `lifter-core` /
-  `iced-x86`. Run `lifter/target/release/lifter-verify` (all suites) or
+  `iced-x86`. Run `target/release/lifter-verify` (all suites) or
   `--suite NAME`; outputs `dist/verify/<suite>.json` + `summary.json`.
 
 Current suite results (all PASS, 0 mismatches unless noted):
@@ -236,6 +276,16 @@ Current suite results (all PASS, 0 mismatches unless noted):
   [esp+4]=target, [esp+8..]=args, eax propagation, caller esp/stack integrity,
   direct rel32 external call, out-of-range internal indirect call, and no-range/
   size=0 legacy trap behavior.
+- `14-multi-elf-link`: 3 linked modules (`mod_a` primary root, `mod_b` cross-module
+  functions/global/vtable/TLS/ctor, `mod_c` A->C->B chain and duplicate host import) at
+  explicit bases `0x01000000/0x01100000/0x01200000` and auto bases
+  `0x01000000/0x01010000/0x01020000`; 12 lifted functions, 0 traps, 1 ctor,
+  deduped `env.host_add` + `env.__tls_get_addr` + `env.__p2w_external_call`;
+  Node/V8 verifies `__wasm_call_ctors` once (ESP/EAX restored, ctor counter==7),
+  cross-module function/global/vtable indirect call root result
+  `eax=0x1c60`, `b_global=0x1d60`, `p2w_has_addr`/`p2w_invoke` on B function,
+  cross-module TLS DTPMOD/DTPOFF pair (`2:0`) and runtime probe `0x12345678`,
+  extern range trampoline, combined image relocations, metadata modules/symbols/ctors/roots.
 - `13-invoke-addr`: fixture proves always-present `p2w_has_addr`/`p2w_invoke` exports,
   base-aware internal starts at loadBase 0x100000, based/unbased import stub matching,
   repeated arg-add invokes restoring x86 esp, unknown-addr and esp==0 sentinel `-99`,

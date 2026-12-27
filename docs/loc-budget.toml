@@ -1,0 +1,13 @@
+# LoC hard ceilings (wc -l over source files; excludes vendor/dist/node_modules/target/docs)
+# Baseline measured 2026-12-27 10:27 JST with fdfind + wc -l:
+#   total 59063, app/src 32125, lifter/crates 14268, lifter/verify 2822,
+#   runtime 4636, graphics/crates 5212
+# Every existing part ceiling is <= half its baseline; total <= half total.
+# New parts (etl) are funded from the total ceiling (must still leave total <= half).
+total_cap = 29400
+app_cap = 16000
+lifter_cap = 6500
+verify_cap = 1200
+runtime_cap = 2300
+graphics_cap = 2200
+etl_cap = 1200

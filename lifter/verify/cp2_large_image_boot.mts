@@ -11,13 +11,16 @@ const imageBytes = new Uint8Array(readFileSync(cfg.image))
 const source: WasmAssetSource = {
   readWasmSync(id: string, offset = 0, length?: number): Uint8Array {
     const bytes = id === "runtime-threads" ? runtimeBytes : targetBytes
-    return bytes.slice(offset, length === undefined ? bytes.byteLength : offset + length)
+    const end = length === undefined ? bytes.byteLength : offset + length
+    return bytes.slice(offset, end)
   },
   wasmSize(id: string): number {
-    return id === "runtime-threads" ? runtimeBytes.byteLength : targetBytes.byteLength
+    return id === "runtime-threads"
+      ? runtimeBytes.byteLength : targetBytes.byteLength
   },
   readMemoryImageSync(_id: string, offset = 0, length?: number): Uint8Array {
-    return imageBytes.slice(offset, length === undefined ? imageBytes.byteLength : offset + length)
+    const end = length === undefined ? imageBytes.byteLength : offset + length
+    return imageBytes.slice(offset, end)
   },
   memoryImageSize(): number { return imageBytes.byteLength },
 }
@@ -42,7 +45,8 @@ try {
   report.staticImageBytes = layout?.staticImageBytes
   report.configPtr = layout?.configPtr
   report.magicAddr = cfg.magicAddr
-  report.magicInMemory = layout ? new DataView(layout.buffer).getUint32(cfg.magicAddr, true) : null
+  report.magicInMemory = layout
+    ? new DataView(layout.buffer).getUint32(cfg.magicAddr, true) : null
   report.memoryBytes = layout?.memory.buffer.byteLength
   report.bootEvents = boot
   report.unresolvedImports = result.unresolvedImports.map((u) => u.name)

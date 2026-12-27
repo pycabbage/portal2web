@@ -1,0 +1,6 @@
+[package]
+name = "p2w-run-stress"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]

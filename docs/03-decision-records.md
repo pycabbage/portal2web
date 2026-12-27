@@ -103,7 +103,7 @@ Source SDK License の範囲内で流用可。分配/改変は許諾済み Valve
 - **最終 lifter は Rust で全面実装**: `iced-x86`(x86-32 デコード)+ 自前 IR + `wasm-encoder`(wasm32 出力)。Cranelift は補助、RetDec / Remill+McSema / llvm-mctoll / QEMU は参照・検証 oracle 用。
 - 関数境界の主情報源は `.eh_frame` FDE(全 ELF で 202,514 件)。ゲーム本体の `.symtab` は公開シンボルのみのため過信しない。
 - 数値 oracle: Unicorn 2.1.4 による差分テスト(ネイティブ x86 実行由来)。
-- PoC 済み: `lifter/crates/lifter-core` + `lifter/crates/lifter-cli`(libtier0.so の 1 関数を wasm 化、330 ケース全一致、`WebAssembly.validate=true`)。記録は `docs/verification/03-poc-*.json`。
+- PoC 済み: `crates/lifter-core` + `crates/lifter-cli`(libtier0.so の 1 関数を wasm 化、330 ケース全一致、`WebAssembly.validate=true`)。記録は `docs/verification/03-poc-*.json`。
 - 前提条件(Gate 0 残課題): 1.9M リロケーション/TEXTREL 35本への対応、欠落ライブラリ(SDL2 等)のシム、フラグ・分岐・call/ret・SSE2・x87・TLS・例外・jump table の実装。
 - **第1段拡張済(2026-12-27)**: `.eh_frame` FDE 抽出(libtier0 1361件)、flags/Jcc/jmp/call/ret、整数/SSE2、reloc/GOT/PLT/TEXTREL、外部importスタブ。差分テスト 42関数/484ケース全一致、SSE 64/64、import 24/24。Rust 実装 3,821行(初回目安1,500行は超過、表駆動で抑制中)。残: x87/TLS/例外/LSDA/jump table/未知間接分岐、string ops 等 trap 命令。
 

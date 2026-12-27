@@ -1,22 +1,18 @@
+function baseHref(): string {
+  return typeof location === "undefined" ? "http://localhost/" : location.href
+}
+
 export function normalizeBaseUrl(raw: string): string {
-  const base = new URL(
-    raw.endsWith("/") ? raw : `${raw}/`,
-    globalThis.location?.href ?? "http://localhost/"
-  )
-  return base.toString()
+  return new URL(raw.endsWith("/") ? raw : `${raw}/`, baseHref()).toString()
 }
 
 export function assetUrl(baseUrl: string, key: string): string {
-  const base = new URL(
-    baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`,
-    globalThis.location?.href ?? "http://localhost/"
-  )
-  const encodedKey = key
+  const encoded = key
     .split("/")
-    .filter((part) => part.length > 0)
-    .map((part) => encodeURIComponent(part))
+    .filter(Boolean)
+    .map(encodeURIComponent)
     .join("/")
-  return new URL(encodedKey, base).toString()
+  return new URL(encoded, normalizeBaseUrl(baseUrl)).toString()
 }
 
 export function manifestUrl(baseUrl: string): string {

@@ -1,80 +1,45 @@
-import type { WorkerAdapter, WorkerConnection, WorkerPort } from "./worker-adapter.ts"
-
-interface NodePortLike {
-  postMessage(message: unknown): void
-  on(event: "message", listener: (message: unknown) => void): void
-  close?(): void
-}
+import type { WorkerAdapter } from "./worker-adapter.ts"
 
 interface NodeWorkerLike {
   postMessage(message: unknown): void
-  on(event: "message", listener: (message: unknown) => void): void
-  on(event: "error", listener: (error: unknown) => void): void
-  on(event: "exit", listener: (code: number) => void): void
+  on(event: "message" | "error", listener: (data: unknown) => void): void
   terminate(): Promise<number>
 }
-
-interface NodeWorkerThreadsLike {
-  Worker: new (script: string | URL, options?: { readonly name?: string }) => NodeWorkerLike
+interface NodeThreadsMod {
+  Worker: new (
+    script: string | URL,
+    opts?: { readonly name?: string }
+  ) => NodeWorkerLike
 }
 
-function isNodeWorkerThreads(value: unknown): value is NodeWorkerThreadsLike {
+function isNodeThreads(v: unknown): v is NodeThreadsMod {
   return (
-    typeof value === "object" &&
-    value !== null &&
-    "Worker" in value &&
-    typeof value.Worker === "function"
+    typeof v === "object" &&
+    v !== null &&
+    "Worker" in v &&
+    typeof v.Worker === "function"
   )
 }
 
-async function loadNodeWorkerThreads(): Promise<NodeWorkerThreadsLike> {
-  const specifier = "node:worker_threads"
-  const imported: unknown = await import(/* @vite-ignore */ specifier)
-  if (!isNodeWorkerThreads(imported)) {
-    throw new Error("node:worker_threads is not available in this environment")
-  }
-  return imported
-}
-
-export function nodeParentPort(parentPort: NodePortLike): WorkerPort {
-  return {
-    postMessage(message) {
-      parentPort.postMessage(message)
-    },
-    onMessage(handler) {
-      parentPort.on("message", (message) => handler(message))
-    },
-    close() {
-      parentPort.close?.()
-    },
-  }
-}
-
-/** Async factory because browser bundles must not statically resolve node: builtins. */
 export async function createNodeWorkerAdapter(): Promise<WorkerAdapter> {
-  const threads = await loadNodeWorkerThreads()
+  const spec = "node:worker_threads"
+  const mod: unknown = await import(/* @vite-ignore */ spec)
+  if (!isNodeThreads(mod)) {
+    throw new Error("node:worker_threads is unavailable")
+  }
   return {
-    createWorker(script, options): WorkerConnection {
-      const worker = new threads.Worker(script, { name: options?.name })
-      const port: WorkerPort = {
-        postMessage(message) {
-          worker.postMessage(message)
-        },
-        onMessage(handler) {
-          worker.on("message", (message) => handler(message))
-        },
-        onError(handler) {
-          worker.on("error", (error) => handler(error))
-        },
-        close() {
-          void worker.terminate()
-        },
-      }
+    createWorker(script, opts) {
+      const w = new mod.Worker(script, { name: opts?.name })
       return {
-        port,
-        terminate() {
-          return worker.terminate()
+        port: {
+          postMessage: (m) => w.postMessage(m),
+          onMessage: (h) => w.on("message", h),
+          onError: (h) => w.on("error", h),
+          close: () => {
+            void w.terminate()
+          },
         },
+        terminate: () => w.terminate(),
       }
     },
   }

@@ -1,8 +1,0 @@
-[package]
-name = "lifter-core"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-iced-x86 = "1.22"
-wasm-encoder = "0.264"

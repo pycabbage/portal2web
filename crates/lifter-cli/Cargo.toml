@@ -1,0 +1,12 @@
+[package]
+name = "lifter-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "lift-poc"
+path = "src/main.rs"
+
+[dependencies]
+lifter-core = { path = "../lifter-core" }
+serde_json.workspace = true

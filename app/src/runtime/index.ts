@@ -1,7 +1,5 @@
 export * from "./abi.ts"
-export * from "./tls-layout.ts"
 export * from "./shared-memory-layout.ts"
-export * from "./shared-job-queue.ts"
 export * from "./thread-table.ts"
 export * from "./worker-adapter.ts"
 export * from "./browser-adapter.ts"

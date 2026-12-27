@@ -1,479 +1,135 @@
 import {
-  GPU_TEXTURE_FORMAT_BC1_RGBA_UNORM,
-  GPU_TEXTURE_FORMAT_BC3_RGBA_UNORM,
-  GPU_TEXTURE_FORMAT_BGRA8_UNORM,
-  GPU_TEXTURE_FORMAT_BGRA8_UNORM_SRGB,
-  GPU_TEXTURE_FORMAT_DEPTH16_UNORM,
-  GPU_TEXTURE_FORMAT_DEPTH24_PLUS,
-  GPU_TEXTURE_FORMAT_DEPTH24_PLUS_STENCIL8,
-  GPU_TEXTURE_FORMAT_DEPTH32_FLOAT,
-  GPU_TEXTURE_FORMAT_R16_FLOAT,
-  GPU_TEXTURE_FORMAT_R32_FLOAT,
-  GPU_TEXTURE_FORMAT_R8_UNORM,
-  GPU_TEXTURE_FORMAT_RG8_UNORM,
-  GPU_TEXTURE_FORMAT_RG16_FLOAT,
-  GPU_TEXTURE_FORMAT_RG32_FLOAT,
-  GPU_TEXTURE_FORMAT_RGBA16_FLOAT,
-  GPU_TEXTURE_FORMAT_RGBA32_FLOAT,
-  GPU_TEXTURE_FORMAT_RGBA8_UNORM,
-  GPU_TEXTURE_FORMAT_RGBA8_UNORM_SRGB,
-  GPU_TEXTURE_FORMAT_RGB10A2_UNORM,
+  GPU_TEXTURE_FORMAT_BGRA8_UNORM as BGRA8,
+  GPU_TEXTURE_FORMAT_BGRA8_UNORM_SRGB as BGRA8_SRGB,
+  GPU_TEXTURE_FORMAT_RGBA8_UNORM as RGBA8,
+  GPU_TEXTURE_FORMAT_RGBA8_UNORM_SRGB as RGBA8_SRGB,
 } from "../../shared/gpu-command.ts"
-import {
-  D3DFMT_A16B16G16R16,
-  D3DFMT_A16B16G16R16F,
-  D3DFMT_A1R5G5B5,
-  D3DFMT_A2B10G10R10,
-  D3DFMT_A2R10G10B10,
-  D3DFMT_A32B32G32R32F,
-  D3DFMT_A4R4G4B4,
-  D3DFMT_A8,
-  D3DFMT_A8B8G8R8,
-  D3DFMT_A8L8,
-  D3DFMT_A8R8G8B8,
-  D3DFMT_D16,
-  D3DFMT_D16_LOCKABLE,
-  D3DFMT_D24FS8,
-  D3DFMT_D24S8,
-  D3DFMT_D24X8,
-  D3DFMT_D32,
-  D3DFMT_D32F_LOCKABLE,
-  D3DFMT_D32_LOCKABLE,
-  D3DFMT_DXT1,
-  D3DFMT_DXT2,
-  D3DFMT_DXT3,
-  D3DFMT_DXT4,
-  D3DFMT_DXT5,
-  D3DFMT_G16R16,
-  D3DFMT_G16R16F,
-  D3DFMT_G32R32F,
-  D3DFMT_INDEX16,
-  D3DFMT_INDEX32,
-  D3DFMT_L16,
-  D3DFMT_L8,
-  D3DFMT_Q8W8V8U8,
-  D3DFMT_R16F,
-  D3DFMT_R32F,
-  D3DFMT_R5G6B5,
-  D3DFMT_R8G8B8,
-  D3DFMT_V16U16,
-  D3DFMT_V8U8,
-  D3DFMT_VERTEXDATA,
-  D3DFMT_X1R5G5B5,
-  D3DFMT_X4R4G4B4,
-  D3DFMT_X8B8G8R8,
-  D3DFMT_X8R8G8B8,
-} from "./constants.ts"
 
 export interface D3D9FormatInfo {
   readonly name: string
-  /** WebGPU format string, or null when WebGPU has no direct equivalent. */
-  readonly webgpu: string | null
-  /** Format code sent on GPU_OP_CREATE_TEXTURE (0/1 preserve CP3 semantics). */
+  readonly webgpu: GPUTextureFormat | null
   readonly gpuCode: number | null
-  /** Tightly packed bytes per pixel for uncompressed formats (0 = compressed/block). */
   readonly bytesPerPixel: number
   readonly blockBytes?: number
   readonly blockWidth?: number
   readonly blockHeight?: number
   readonly depth?: boolean
-  readonly srgb?: boolean
-  /** True when the WebGPU format is not an exact match and conversion is required. */
   readonly approximate?: boolean
 }
 
-const FORMAT_TABLE: Readonly<Record<number, D3D9FormatInfo>> = {
-  [D3DFMT_R8G8B8]: {
-    name: "R8G8B8",
-    webgpu: "rgba8unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_RGBA8_UNORM,
-    // Packed 24-bit source; shim's UnlockRect upload path currently only
-    // supports 4-byte-per-pixel formats (note: shim side).
-    bytesPerPixel: 3,
-    approximate: true,
-  },
-  [D3DFMT_A8R8G8B8]: {
-    name: "A8R8G8B8",
-    webgpu: "bgra8unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_BGRA8_UNORM,
-    bytesPerPixel: 4,
-  },
-  [D3DFMT_X8R8G8B8]: {
-    name: "X8R8G8B8",
-    webgpu: "bgra8unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_BGRA8_UNORM,
-    bytesPerPixel: 4,
-  },
-  [D3DFMT_R5G6B5]: {
-    name: "R5G6B5",
-    webgpu: "rgba8unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_RGBA8_UNORM,
-    bytesPerPixel: 2,
-    approximate: true,
-  },
-  [D3DFMT_X1R5G5B5]: {
-    name: "X1R5G5B5",
-    webgpu: "rgba8unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_RGBA8_UNORM,
-    bytesPerPixel: 2,
-    approximate: true,
-  },
-  [D3DFMT_A1R5G5B5]: {
-    name: "A1R5G5B5",
-    webgpu: "rgba8unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_RGBA8_UNORM,
-    bytesPerPixel: 2,
-    approximate: true,
-  },
-  [D3DFMT_A4R4G4B4]: {
-    name: "A4R4G4B4",
-    webgpu: "rgba8unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_RGBA8_UNORM,
-    bytesPerPixel: 2,
-    approximate: true,
-  },
-  [D3DFMT_X4R4G4B4]: {
-    name: "X4R4G4B4",
-    webgpu: "rgba8unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_RGBA8_UNORM,
-    bytesPerPixel: 2,
-    approximate: true,
-  },
-  [D3DFMT_A2B10G10R10]: {
-    name: "A2B10G10R10",
-    webgpu: "rgb10a2unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_RGB10A2_UNORM,
-    bytesPerPixel: 4,
-  },
-  [D3DFMT_A2R10G10B10]: {
-    name: "A2R10G10B10",
-    webgpu: "rgb10a2unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_RGB10A2_UNORM,
-    bytesPerPixel: 4,
-    approximate: true,
-  },
-  [D3DFMT_A8B8G8R8]: {
-    name: "A8B8G8R8",
-    webgpu: "rgba8unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_RGBA8_UNORM,
-    bytesPerPixel: 4,
-  },
-  [D3DFMT_X8B8G8R8]: {
-    name: "X8B8G8R8",
-    webgpu: "rgba8unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_RGBA8_UNORM,
-    bytesPerPixel: 4,
-  },
-  [D3DFMT_A8]: {
-    name: "A8",
-    webgpu: "r8unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_R8_UNORM,
-    // Alpha-only: WebGPU has no alpha8 format; sampled as (A,0,0,1).
-    bytesPerPixel: 1,
-    approximate: true,
-  },
-  [D3DFMT_L8]: {
-    name: "L8",
-    webgpu: "r8unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_R8_UNORM,
-    // Luminance: WebGPU has no luminance format; sampled as (L,0,0,1)
-    // instead of D3D9 (L,L,L,1) unless the shader swizzles.
-    bytesPerPixel: 1,
-    approximate: true,
-  },
-  [D3DFMT_A8L8]: {
-    name: "A8L8",
-    webgpu: "rg8unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_RG8_UNORM,
-    // D3D9 stores (L,A) while WebGPU samples (R,G)=(L,A); no swizzle format.
-    bytesPerPixel: 2,
-    approximate: true,
-  },
-  [D3DFMT_L16]: {
-    name: "L16",
-    webgpu: "r16float",
-    gpuCode: GPU_TEXTURE_FORMAT_R16_FLOAT,
-    // WebGPU has no 16-bit unorm color format; nearest is r16float.
-    bytesPerPixel: 2,
-    approximate: true,
-  },
-  [D3DFMT_G16R16]: {
-    name: "G16R16",
-    webgpu: "rg16float",
-    gpuCode: GPU_TEXTURE_FORMAT_RG16_FLOAT,
-    // WebGPU has no 16-bit unorm color format; nearest is rg16float.
-    bytesPerPixel: 4,
-    approximate: true,
-  },
-  [D3DFMT_A16B16G16R16]: {
-    name: "A16B16G16R16",
-    webgpu: "rgba16float",
-    gpuCode: GPU_TEXTURE_FORMAT_RGBA16_FLOAT,
-    // WebGPU has no 16-bit unorm color format; nearest is rgba16float.
-    bytesPerPixel: 8,
-    approximate: true,
-  },
-  [D3DFMT_R16F]: {
-    name: "R16F",
-    webgpu: "r16float",
-    gpuCode: GPU_TEXTURE_FORMAT_R16_FLOAT,
-    bytesPerPixel: 2,
-  },
-  [D3DFMT_G16R16F]: {
-    name: "G16R16F",
-    webgpu: "rg16float",
-    gpuCode: GPU_TEXTURE_FORMAT_RG16_FLOAT,
-    bytesPerPixel: 4,
-  },
-  [D3DFMT_A16B16G16R16F]: {
-    name: "A16B16G16R16F",
-    webgpu: "rgba16float",
-    gpuCode: GPU_TEXTURE_FORMAT_RGBA16_FLOAT,
-    bytesPerPixel: 8,
-  },
-  [D3DFMT_R32F]: {
-    name: "R32F",
-    webgpu: "r32float",
-    gpuCode: GPU_TEXTURE_FORMAT_R32_FLOAT,
-    bytesPerPixel: 4,
-  },
-  [D3DFMT_G32R32F]: {
-    name: "G32R32F",
-    webgpu: "rg32float",
-    gpuCode: GPU_TEXTURE_FORMAT_RG32_FLOAT,
-    bytesPerPixel: 8,
-  },
-  [D3DFMT_A32B32G32R32F]: {
-    name: "A32B32G32R32F",
-    webgpu: "rgba32float",
-    gpuCode: GPU_TEXTURE_FORMAT_RGBA32_FLOAT,
-    bytesPerPixel: 16,
-  },
-  [D3DFMT_DXT1]: {
-    name: "DXT1",
-    webgpu: "bc1-rgba-unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_BC1_RGBA_UNORM,
-    bytesPerPixel: 0,
-    blockBytes: 8,
-    blockWidth: 4,
-    blockHeight: 4,
-  },
-  [D3DFMT_DXT2]: {
-    name: "DXT2",
-    webgpu: "bc3-rgba-unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_BC3_RGBA_UNORM,
-    bytesPerPixel: 0,
-    blockBytes: 16,
-    blockWidth: 4,
-    blockHeight: 4,
-    approximate: true,
-  },
-  [D3DFMT_DXT3]: {
-    name: "DXT3",
-    webgpu: "bc3-rgba-unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_BC3_RGBA_UNORM,
-    bytesPerPixel: 0,
-    blockBytes: 16,
-    blockWidth: 4,
-    blockHeight: 4,
-    approximate: true,
-  },
-  [D3DFMT_DXT4]: {
-    name: "DXT4",
-    webgpu: "bc3-rgba-unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_BC3_RGBA_UNORM,
-    bytesPerPixel: 0,
-    blockBytes: 16,
-    blockWidth: 4,
-    blockHeight: 4,
-    approximate: true,
-  },
-  [D3DFMT_DXT5]: {
-    name: "DXT5",
-    webgpu: "bc3-rgba-unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_BC3_RGBA_UNORM,
-    bytesPerPixel: 0,
-    blockBytes: 16,
-    blockWidth: 4,
-    blockHeight: 4,
-    approximate: true,
-  },
-  [D3DFMT_D16_LOCKABLE]: {
-    name: "D16_LOCKABLE",
-    webgpu: "depth16unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_DEPTH16_UNORM,
-    bytesPerPixel: 2,
-    depth: true,
-  },
-  [D3DFMT_D16]: {
-    name: "D16",
-    webgpu: "depth16unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_DEPTH16_UNORM,
-    bytesPerPixel: 2,
-    depth: true,
-  },
-  [D3DFMT_D32]: {
-    name: "D32",
-    webgpu: "depth32float",
-    gpuCode: GPU_TEXTURE_FORMAT_DEPTH32_FLOAT,
-    bytesPerPixel: 4,
-    depth: true,
-  },
-  [D3DFMT_D32F_LOCKABLE]: {
-    name: "D32F_LOCKABLE",
-    webgpu: "depth32float",
-    gpuCode: GPU_TEXTURE_FORMAT_DEPTH32_FLOAT,
-    bytesPerPixel: 4,
-    depth: true,
-  },
-  [D3DFMT_D32_LOCKABLE]: {
-    name: "D32_LOCKABLE",
-    webgpu: "depth32float",
-    gpuCode: GPU_TEXTURE_FORMAT_DEPTH32_FLOAT,
-    bytesPerPixel: 4,
-    depth: true,
-  },
-  [D3DFMT_D24S8]: {
-    name: "D24S8",
-    webgpu: "depth24plus-stencil8",
-    gpuCode: GPU_TEXTURE_FORMAT_DEPTH24_PLUS_STENCIL8,
-    bytesPerPixel: 4,
-    depth: true,
-  },
-  [D3DFMT_D24X8]: {
-    name: "D24X8",
-    webgpu: "depth24plus",
-    gpuCode: GPU_TEXTURE_FORMAT_DEPTH24_PLUS,
-    bytesPerPixel: 4,
-    depth: true,
-  },
-  [D3DFMT_D24FS8]: {
-    name: "D24FS8",
-    webgpu: "depth24plus-stencil8",
-    gpuCode: GPU_TEXTURE_FORMAT_DEPTH24_PLUS_STENCIL8,
-    bytesPerPixel: 4,
-    depth: true,
-  },
-  [D3DFMT_V8U8]: {
-    name: "V8U8",
-    webgpu: "rg8unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_RG8_UNORM,
-    // Signed bump values (-128..127) approximate as unorm (0..1).
-    bytesPerPixel: 2,
-    approximate: true,
-  },
-  [D3DFMT_Q8W8V8U8]: {
-    name: "Q8W8V8U8",
-    webgpu: "rgba8unorm",
-    gpuCode: GPU_TEXTURE_FORMAT_RGBA8_UNORM,
-    // D3D9 channel order is Q(alpha),W,V,U; WebGPU samples as R,G,B,A.
-    bytesPerPixel: 4,
-    approximate: true,
-  },
-  [D3DFMT_V16U16]: {
-    name: "V16U16",
-    webgpu: "rg16float",
-    gpuCode: GPU_TEXTURE_FORMAT_RG16_FLOAT,
-    // WebGPU has no 16-bit unorm color format; nearest is rg16float.
-    bytesPerPixel: 4,
-    approximate: true,
-  },
-  [D3DFMT_INDEX16]: {
-    name: "INDEX16",
-    webgpu: null,
-    gpuCode: null,
-    bytesPerPixel: 2,
-  },
-  [D3DFMT_INDEX32]: {
-    name: "INDEX32",
-    webgpu: null,
-    gpuCode: null,
-    bytesPerPixel: 4,
-  },
-  [D3DFMT_VERTEXDATA]: {
-    name: "VERTEXDATA",
-    webgpu: null,
-    gpuCode: null,
-    bytesPerPixel: 0,
-  },
+const [A, D, B8, B16] = [1, 2, 4, 8]
+// id,name,webgpu,gpuCode,bpp,flags(1=approx,2=depth,4=bc8,8=bc16)
+const SPEC =
+  "20,R8G8B8,rgba8unorm,0,3,1;21,A8R8G8B8,bgra8unorm,1,4;22,X8R8G8B8,bgra8unorm,1,4;" +
+  "23,R5G6B5,rgba8unorm,0,2,1;24,X1R5G5B5,rgba8unorm,0,2,1;25,A1R5G5B5,rgba8unorm,0,2,1;" +
+  "26,A4R4G4B4,rgba8unorm,0,2,1;28,A8,r8unorm,2,1,1;30,X4R4G4B4,rgba8unorm,0,2,1;" +
+  "31,A2B10G10R10,rgb10a2unorm,15,4;32,A8B8G8R8,rgba8unorm,0,4;33,X8B8G8R8,rgba8unorm,0,4;" +
+  "34,G16R16,rg16float,5,4,1;35,A2R10G10B10,rgb10a2unorm,15,4,1;" +
+  "36,A16B16G16R16,rgba16float,6,8,1;50,L8,r8unorm,2,1,1;51,A8L8,rg8unorm,3,2,1;" +
+  "60,V8U8,rg8unorm,3,2,1;63,Q8W8V8U8,rgba8unorm,0,4,1;64,V16U16,rg16float,5,4,1;" +
+  "70,D16_LOCKABLE,depth16unorm,16,2,2;71,D32,depth32float,11,4,2;" +
+  "75,D24S8,depth24plus-stencil8,12,4,2;77,D24X8,depth24plus,10,4,2;" +
+  "80,D16,depth16unorm,16,2,2;81,L16,r16float,4,2,1;82,D32F_LOCKABLE,depth32float,11,4,2;" +
+  "83,D24FS8,depth24plus-stencil8,12,4,2;84,D32_LOCKABLE,depth32float,11,4,2;" +
+  "100,VERTEXDATA,,,-0;101,INDEX16,,,2;102,INDEX32,,,4;111,R16F,r16float,4,2;" +
+  "112,G16R16F,rg16float,5,4;113,A16B16G16R16F,rgba16float,6,8;114,R32F,r32float,7,4;" +
+  "115,G32R32F,rg32float,8,8;116,A32B32G32R32F,rgba32float,9,16;" +
+  "827611204,DXT1,bc1-rgba-unorm,17,0,4;844388420,DXT2,bc2-rgba-unorm,20,0,9;" +
+  "861165636,DXT3,bc2-rgba-unorm,20,0,9;877942852,DXT4,bc3-rgba-unorm,18,0,9;" +
+  "894720068,DXT5,bc3-rgba-unorm,18,0,9"
+
+const WGPU_SET = new Set<GPUTextureFormat>([
+  "rgba8unorm",
+  "bgra8unorm",
+  "r8unorm",
+  "rg8unorm",
+  "r16float",
+  "rg16float",
+  "rgba16float",
+  "r32float",
+  "rg32float",
+  "rgba32float",
+  "depth24plus",
+  "depth32float",
+  "depth24plus-stencil8",
+  "rgb10a2unorm",
+  "depth16unorm",
+  "bc1-rgba-unorm",
+  "bc2-rgba-unorm",
+  "bc3-rgba-unorm",
+])
+
+function toWgpu(s: string): GPUTextureFormat | null {
+  for (const f of WGPU_SET) {
+    if (f === s) {
+      return f
+    }
+  }
+  return null
 }
 
-export function formatInfo(format: number): D3D9FormatInfo | undefined {
-  return FORMAT_TABLE[format >>> 0]
+const TABLE: Record<number, D3D9FormatInfo> = {}
+for (const row of SPEC.split(";")) {
+  const [id, name = "", wf = "", gc = "", bpp = "0", fl = "0"] = row.split(",")
+  const f = Number(fl)
+  const blockBytes = f & B8 ? 8 : f & B16 ? 16 : undefined
+  TABLE[Number(id)] = {
+    name,
+    webgpu: wf ? toWgpu(wf) : null,
+    gpuCode: gc ? Number(gc) : null,
+    bytesPerPixel: Math.abs(Number(bpp)),
+    ...(blockBytes ? { blockBytes, blockWidth: 4, blockHeight: 4 } : null),
+    ...(f & D ? { depth: true } : null),
+    ...(f & A ? { approximate: true } : null),
+  }
 }
 
-export function formatName(format: number): string {
-  return formatInfo(format)?.name ?? `D3DFMT(0x${(format >>> 0).toString(16)})`
+export function formatInfo(fmt: number): D3D9FormatInfo | undefined {
+  return TABLE[fmt >>> 0]
 }
 
-export function isSupportedFormat(format: number): boolean {
-  return (formatInfo(format)?.webgpu ?? null) !== null
+export function isDepthFormat(fmt: number): boolean {
+  return TABLE[fmt >>> 0]?.depth === true
 }
 
-export function isDepthFormat(format: number): boolean {
-  return formatInfo(format)?.depth === true
+export function gpuFormatCode(fmt: number): number | null {
+  return TABLE[fmt >>> 0]?.gpuCode ?? null
 }
 
-export function gpuFormatCode(format: number): number | null {
-  return formatInfo(format)?.gpuCode ?? null
+export function webgpuFormatOf(fmt: number): GPUTextureFormat | null {
+  return TABLE[fmt >>> 0]?.webgpu ?? null
 }
 
-export function webgpuFormatOf(format: number): string | null {
-  return formatInfo(format)?.webgpu ?? null
-}
-
-/** Tightly packed row pitch (D3D9 lock pitch) for a surface level. */
-export function surfacePitch(format: number, width: number): number {
-  const info = formatInfo(format)
+export function surfacePitch(fmt: number, w: number): number {
+  const info = TABLE[fmt >>> 0]
   if (!info) {
-    return width * 4
+    return w * 4
   }
-  if (info.blockBytes && info.blockWidth && info.blockHeight) {
-    const blocksX = Math.max(1, Math.ceil(width / info.blockWidth))
-    return blocksX * info.blockBytes
-  }
-  return Math.max(1, width) * info.bytesPerPixel
+  return info.blockBytes && info.blockWidth
+    ? Math.max(1, Math.ceil(w / info.blockWidth)) * info.blockBytes
+    : Math.max(1, w) * info.bytesPerPixel
 }
 
-/** Total tightly packed byte size of a D3D9 surface level (including BC blocks). */
-export function surfaceByteSize(format: number, width: number, height: number): number {
-  const info = formatInfo(format)
-  if (info?.blockBytes && info.blockWidth && info.blockHeight) {
-    const blocksX = Math.max(1, Math.ceil(width / info.blockWidth))
-    const blocksY = Math.max(1, Math.ceil(height / info.blockHeight))
-    return blocksX * blocksY * info.blockBytes
-  }
-  return surfacePitch(format, width) * Math.max(1, height)
+export function surfaceByteSize(fmt: number, w: number, h: number): number {
+  const info = TABLE[fmt >>> 0]
+  const rows =
+    info?.blockBytes && info.blockHeight
+      ? Math.max(1, Math.ceil(h / info.blockHeight))
+      : Math.max(1, h)
+  return surfacePitch(fmt, w) * rows
 }
 
-/**
- * D3DCOLOR (0xAARRGGBB) to the GPU CLEAR command's packed 0xRRGGBBAA layout.
- */
-export function packD3DColorToGpuRgba(color: number): number {
-  const value = color >>> 0
-  const r = (value >>> 16) & 0xff
-  const g = (value >>> 8) & 0xff
-  const b = value & 0xff
-  const a = (value >>> 24) & 0xff
-  return ((r << 24) | (g << 16) | (b << 8) | a) >>> 0
-}
-
-export function d3dColorToFloatRgba(color: number): readonly [number, number, number, number] {
-  const value = color >>> 0
-  return [
-    ((value >>> 16) & 0xff) / 255,
-    ((value >>> 8) & 0xff) / 255,
-    (value & 0xff) / 255,
-    ((value >>> 24) & 0xff) / 255,
-  ]
+export function packD3DColorToGpuRgba(c: number): number {
+  const v = c >>> 0
+  return (
+    ((((v >>> 16) & 0xff) << 24) |
+      (((v >>> 8) & 0xff) << 16) |
+      ((v & 0xff) << 8) |
+      ((v >>> 24) & 0xff)) >>>
+    0
+  )
 }
 
 export function srgbVariantOfGpuCode(code: number): number | null {
-  if (code === GPU_TEXTURE_FORMAT_BGRA8_UNORM) {
-    return GPU_TEXTURE_FORMAT_BGRA8_UNORM_SRGB
-  }
-  if (code === GPU_TEXTURE_FORMAT_RGBA8_UNORM) {
-    return GPU_TEXTURE_FORMAT_RGBA8_UNORM_SRGB
-  }
-  return null
+  return code === BGRA8 ? BGRA8_SRGB : code === RGBA8 ? RGBA8_SRGB : null
 }

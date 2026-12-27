@@ -158,3 +158,6 @@ vite.config.ts.timestamp-*
 
 vendor/*
 !vendor/checksums.txt
+
+# Rust build outputs
+target/

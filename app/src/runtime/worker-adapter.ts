@@ -11,5 +11,8 @@ export interface WorkerConnection {
 }
 
 export interface WorkerAdapter {
-  createWorker(script: string | URL, options?: { readonly name?: string }): WorkerConnection
+  createWorker(
+    script: string | URL,
+    options?: { readonly name?: string }
+  ): WorkerConnection
 }

@@ -6,26 +6,53 @@ import { SteamShim } from "../host/steam/shim.ts"
 import { D3D9Shim } from "../host/d3d9/shim.ts"
 import { D3D9SharedState } from "../host/d3d9/shared.ts"
 import { createCp3D3D9DrawShaderLibrary } from "../host/d3d9/fixture-shaders.ts"
+import { rangeContains } from "./multi-module.ts"
+import type { AddressRange } from "./multi-module.ts"
 import {
   WasmImportResolver,
   createSharedAtomicHostAllocator,
   runtimeExportNameSet,
 } from "./wasm-imports.ts"
-import type { HostCdeclFunction, HostDirectFunction, WasmImportPlan } from "./wasm-imports.ts"
-import { isWasmFunction, requireSharedArrayBuffer } from "./wasm-helpers.ts"
+import type {
+  HostCdeclFunction,
+  HostDirectFunction,
+  WasmImportPlan,
+} from "./wasm-imports.ts"
+import {
+  defaultClockNs,
+  getI32Global,
+  getWasmFunction,
+  moduleFunctionExports,
+  requireSharedArrayBuffer,
+  setEntryStackPointer,
+  setStackPointer,
+} from "./wasm-helpers.ts"
+import type { SharedShimOptions } from "./wasm-helpers.ts"
 
-export interface WorkerInstanceInit {
+export interface WorkerTargetInit {
+  readonly module: WebAssembly.Module
+  readonly importPlan?: WasmImportPlan
+  readonly liftedEntryExportName?: string
+  readonly ranges?: ReadonlyArray<AddressRange>
+}
+
+export interface WorkerTargetRuntime {
+  readonly index: number
+  readonly module: WebAssembly.Module
+  readonly importPlan: WasmImportPlan
+  readonly ranges: ReadonlyArray<AddressRange>
+  readonly exportNames: ReadonlySet<string>
+  readonly liftedEntryExportName: string
+  getInstance(): WebAssembly.Instance
+  hasInstance(): boolean
+}
+
+export interface WorkerInstanceInit extends SharedShimOptions {
   readonly memory: WebAssembly.Memory
   readonly runtimeModule: WebAssembly.Module
   readonly targetModule: WebAssembly.Module
+  readonly targets?: ReadonlyArray<WorkerTargetInit>
   readonly clockNs?: (clockId: number) => bigint
-  readonly unresolvedPolicy?: "error" | "stub"
-  readonly sdlShared?: SharedArrayBuffer
-  readonly gpuCommands?: SharedArrayBuffer
-  readonly d3d9Shared?: SharedArrayBuffer
-  readonly d3d9Width?: number
-  readonly d3d9Height?: number
-  readonly d3d9FixtureShaders?: boolean
   readonly hostHeapBase?: number
   readonly hostHeapSize?: number
   readonly hostStubSymbols?: ReadonlyArray<string>
@@ -37,7 +64,9 @@ export interface WorkerInstanceInit {
   readonly steamImports?: Readonly<Record<string, HostDirectFunction>>
   readonly importResolver?: WasmImportResolver
   readonly importPlan?: WasmImportPlan
-  readonly allowMissingRuntimeInit?: boolean
+  readonly liftedEntryExportName?: string
+  readonly defaultEntryEsp?: number
+  readonly serviceStackTop?: number
 }
 
 export interface WorkerInstanceResult {
@@ -46,70 +75,50 @@ export interface WorkerInstanceResult {
   readonly resolver: WasmImportResolver
   readonly importPlan: WasmImportPlan
   readonly d3d9Shim?: D3D9Shim
+  readonly targets: ReadonlyArray<WorkerTargetRuntime>
+  readonly hasAddress: (addr: number) => boolean
+  readonly invokeAddress: (addr: number, arg: number, esp?: number) => number
+  readonly runWithTarget: <T>(
+    target: WorkerTargetRuntime,
+    esp: number,
+    fn: (inst: WebAssembly.Instance) => T
+  ) => T
 }
 
-function copyDirectImports<T extends HostDirectFunction>(
-  imports: Readonly<Record<string, T>>
-): Record<string, HostDirectFunction> {
-  const copy: Record<string, HostDirectFunction> = {}
-  for (const name of Object.keys(imports)) {
-    const fn = imports[name]
-    if (fn) {
-      copy[name] = fn
-    }
-  }
-  return copy
+function missDispatch(_a: number, _b: number): number {
+  return -1
 }
 
-function defaultClockNs(clockId: number): bigint {
-  if (clockId === 0) {
-    return BigInt(Date.now()) * 1_000_000n
-  }
-  return BigInt(Math.floor(performance.now() * 1_000_000))
-}
-
-/**
- * Instantiate the shared runtime-threads module and a lifted target module
- * against the same shared WebAssembly.Memory, resolving imports through the
- * precomputed import table. Shared by browser/Node Worker entrypoints and by
- * in-process tests.
- */
 export function instantiateWorkerInstance(
   init: WorkerInstanceInit,
-  options?: {
+  opts?: {
     readonly callX86?: (addr: number, arg: number) => number
     readonly onShimWarning?: (error: unknown) => void
   }
 ): WorkerInstanceResult {
   const buffer = requireSharedArrayBuffer(init.memory.buffer)
-  const clockNs = init.clockNs ?? defaultClockNs
-  let entryRef: WebAssembly.Instance | null = null
-  const callX86 =
-    options?.callX86 ??
-    ((addr: number, arg: number): number => {
-      if (!entryRef) {
-        return -1
-      }
-      const invokeFn = entryRef.exports.p2w_invoke
-      if (isWasmFunction(invokeFn)) {
-        return Number(invokeFn(addr, arg)) | 0
-      }
-      const runFn = entryRef.exports.run
-      if (isWasmFunction(runFn)) {
-        return Number(runFn(addr)) | 0
-      }
-      return -1
-    })
+  const targetInits: ReadonlyArray<WorkerTargetInit> = init.targets?.length
+    ? init.targets
+    : [
+        {
+          module: init.targetModule,
+          importPlan: init.importPlan,
+          liftedEntryExportName: init.liftedEntryExportName,
+        },
+      ]
+  let active: WorkerTargetRuntime | null = null
+  let dispatchX86: (a: number, b: number) => number = missDispatch
   const runtimeInstance = new WebAssembly.Instance(init.runtimeModule, {
     env: {
       memory: init.memory,
-      p2w_clock_ns: clockNs,
-      p2w_call_x86: callX86,
+      p2w_clock_ns: init.clockNs ?? defaultClockNs,
+      p2w_call_x86:
+        opts?.callX86 ?? ((a: number, b: number) => dispatchX86(a, b)),
     },
   })
-  let sdlImports = init.sdlImports
-  let steamImports = init.steamImports
-  const sharedHeapAllocator =
+
+  let { sdlImports, steamImports } = init
+  const sharedAlloc =
     init.hostAllocator ??
     ((init.hostHeapSize ?? 0) > 0
       ? createSharedAtomicHostAllocator({
@@ -118,68 +127,59 @@ export function instantiateWorkerInstance(
           hostHeapSize: init.hostHeapSize ?? 0,
         })
       : undefined)
-  if (!sdlImports && !steamImports && init.sdlShared) {
+  if (!init.importResolver && !sdlImports && !steamImports && init.sdlShared) {
     try {
-      const sdlSharedState = new SdlSharedState(init.sdlShared)
       const view = new WasmMemory(init.memory)
-      let allocator: HostAllocator
-      if (sharedHeapAllocator) {
-        allocator = sharedHeapAllocator
-      } else {
-        const base = (init.configPtr ?? 0) + 256
-        const limit = init.scratchOffset ?? base + 16 * 1024
-        allocator = createBumpAllocator(view, base, Math.max(1024, limit - base))
+      const base = (init.configPtr ?? 0) + 256
+      const alloc =
+        sharedAlloc ??
+        createBumpAllocator(
+          view,
+          base,
+          Math.max(1024, (init.scratchOffset ?? base + 16_384) - base)
+        )
+      sdlImports = {
+        ...new SdlShim({
+          memory: view,
+          shared: new SdlSharedState(init.sdlShared),
+          allocator: alloc,
+        }).imports,
       }
-      const sdlShim = new SdlShim({
-        memory: view,
-        shared: sdlSharedState,
-        allocator,
-      })
-      const steamShim = new SteamShim({
-        memory: view,
-        allocator,
-      })
-      sdlImports = copyDirectImports(sdlShim.imports)
-      steamImports = copyDirectImports(steamShim.imports)
+      steamImports = {
+        ...new SteamShim({ memory: view, allocator: alloc }).imports,
+      }
     } catch (error) {
-      options?.onShimWarning?.(error)
+      opts?.onShimWarning?.(error)
     }
   }
+
   const hostFunctions: Record<string, HostCdeclFunction> = {}
-  for (const symbol of init.hostStubSymbols ?? []) {
-    hostFunctions[symbol] = () => 0
+  for (const sym of init.hostStubSymbols ?? []) {
+    hostFunctions[sym] = () => 0
   }
-  for (const [name, fn] of Object.entries(init.hostFunctions ?? {})) {
-    if (!(name in hostFunctions)) {
-      hostFunctions[name] = fn
-    }
+  for (const [k, fn] of Object.entries(init.hostFunctions ?? {})) {
+    hostFunctions[k] ??= fn
   }
+
   let d3d9Shim: D3D9Shim | undefined
-  if (init.d3d9Shared && init.gpuCommands) {
-    if (!sharedHeapAllocator) {
-      throw new Error(
-        "D3D9Shim in Worker requires a shared host heap allocator (set hostHeapBytes > 0 or pass hostAllocator)"
-      )
+  if (!init.importResolver && init.d3d9Shared && init.gpuCommands) {
+    if (!sharedAlloc) {
+      throw new Error("D3D9Shim requires hostHeapBytes > 0")
     }
-    const shim = new D3D9Shim({
+    d3d9Shim = new D3D9Shim({
       memory: new WasmMemory(init.memory),
-      allocator: sharedHeapAllocator,
+      allocator: sharedAlloc,
       gpuCommands: init.gpuCommands,
       sharedState: new D3D9SharedState(init.d3d9Shared),
-      shaderLibrary: init.d3d9FixtureShaders ? createCp3D3D9DrawShaderLibrary() : undefined,
+      shaderLibrary: init.d3d9FixtureShaders
+        ? createCp3D3D9DrawShaderLibrary()
+        : undefined,
       width: init.d3d9Width ?? 640,
       height: init.d3d9Height ?? 480,
     })
-    const d3d9Imports = shim.toCdeclHostImports()
-    const create9 = d3d9Imports.Direct3DCreate9
-    const externalCall = d3d9Imports.__p2w_external_call
-    if (!create9 || !externalCall) {
-      throw new Error("D3D9Shim cdecl host imports missing Direct3DCreate9/__p2w_external_call")
-    }
-    hostFunctions.Direct3DCreate9 = create9
-    hostFunctions.__p2w_external_call = externalCall
-    d3d9Shim = shim
+    Object.assign(hostFunctions, d3d9Shim.toCdeclHostImports())
   }
+
   const resolver =
     init.importResolver ??
     new WasmImportResolver({
@@ -189,17 +189,135 @@ export function instantiateWorkerInstance(
       hostFunctions,
       unresolvedPolicy: init.unresolvedPolicy ?? "error",
       clockNs: init.clockNs,
-      hostAllocator: sharedHeapAllocator,
+      hostAllocator: sharedAlloc,
     })
-  const plan = init.importPlan ?? resolver.plan(init.targetModule)
-  const importObject = resolver.instantiateImportObject(plan, {
-    memory: init.memory,
-    runtimeExports: runtimeInstance.exports,
+
+  const targets: Array<WorkerTargetRuntime> = targetInits.map((t, index) => {
+    const importPlan =
+      t.importPlan ??
+      (index === 0 && init.importPlan
+        ? init.importPlan
+        : resolver.plan(t.module))
+    let inst: WebAssembly.Instance | null = null
+    return {
+      index,
+      module: t.module,
+      importPlan,
+      ranges: t.ranges ?? [],
+      exportNames: moduleFunctionExports(t.module),
+      liftedEntryExportName:
+        t.liftedEntryExportName ?? init.liftedEntryExportName ?? "run",
+      getInstance(): WebAssembly.Instance {
+        if (!inst) {
+          inst = new WebAssembly.Instance(
+            t.module,
+            resolver.instantiateImportObject(importPlan, {
+              memory: init.memory,
+              runtimeExports: runtimeInstance.exports,
+            })
+          )
+          if (init.defaultEntryEsp !== undefined) {
+            setEntryStackPointer(inst, init.defaultEntryEsp)
+          }
+        }
+        return inst
+      },
+      hasInstance: () => inst !== null,
+    }
   })
-  const entryInstance = new WebAssembly.Instance(init.targetModule, importObject)
-  entryRef = entryInstance
-  if (d3d9Shim) {
-    return { runtimeInstance, entryInstance, resolver, importPlan: plan, d3d9Shim }
+  const primary = targets[0]
+  if (!primary) {
+    throw new Error("worker requires at least one target module")
   }
-  return { runtimeInstance, entryInstance, resolver, importPlan: plan }
+  const entryInstance = primary.getInstance()
+
+  function findTarget(addr: number): WorkerTargetRuntime | null {
+    const v = addr >>> 0
+    for (const t of targets) {
+      if (!rangeContains(t.ranges, v)) {
+        continue
+      }
+      if (!t.exportNames.has("p2w_has_addr")) {
+        if (t.exportNames.has("p2w_invoke")) {
+          return t
+        }
+        continue
+      }
+      if (
+        (Number(getWasmFunction(t.getInstance(), "p2w_has_addr")(addr | 0)) |
+          0) ===
+        1
+      ) {
+        return t
+      }
+    }
+    return null
+  }
+
+  function runWithTarget<T>(
+    target: WorkerTargetRuntime,
+    esp: number,
+    fn: (inst: WebAssembly.Instance) => T,
+    restorePrev = false
+  ): T {
+    const inst = target.getInstance()
+    const prev = active
+    if (init.serviceStackTop !== undefined) {
+      setStackPointer(runtimeInstance, init.serviceStackTop)
+    }
+    setEntryStackPointer(inst, esp)
+    active = target
+    try {
+      return fn(inst)
+    } finally {
+      if (init.serviceStackTop !== undefined) {
+        setStackPointer(runtimeInstance, init.serviceStackTop)
+      }
+      setEntryStackPointer(inst, esp)
+      if (restorePrev && prev?.hasInstance()) {
+        setEntryStackPointer(prev.getInstance(), esp)
+      }
+      active = prev
+    }
+  }
+
+  function invokeAddress(addr: number, arg: number, esp?: number): number {
+    let callerEsp = esp
+    if (callerEsp === undefined) {
+      if (active?.hasInstance()) {
+        callerEsp = getI32Global(active.getInstance(), "esp") >>> 0
+      } else if (init.defaultEntryEsp !== undefined) {
+        callerEsp = init.defaultEntryEsp
+      } else {
+        try {
+          callerEsp = getI32Global(entryInstance, "esp") >>> 0
+        } catch {
+          callerEsp = init.scratchOffset ?? 0
+        }
+      }
+    }
+    const target = findTarget(addr)
+    return target
+      ? runWithTarget(
+          target,
+          callerEsp >>> 0,
+          (i) =>
+            Number(getWasmFunction(i, "p2w_invoke")(addr | 0, arg | 0)) | 0,
+          true
+        )
+      : -99
+  }
+  dispatchX86 = invokeAddress
+
+  return {
+    runtimeInstance,
+    entryInstance,
+    resolver,
+    importPlan: primary.importPlan,
+    ...(d3d9Shim ? { d3d9Shim } : null),
+    targets,
+    hasAddress: (a) => findTarget(a) !== null,
+    invokeAddress,
+    runWithTarget,
+  }
 }

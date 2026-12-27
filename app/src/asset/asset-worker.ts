@@ -1,10 +1,15 @@
-import { Context, Effect, Layer, ManagedRuntime, Ref, Result, Schema } from "effect"
-import { manifestUrl } from "../shared/asset-url"
-import { buildManifestIndex, normalizeLogicalPath, parseManifestJson } from "../shared/manifest"
-import type { AssetManifest, ManifestIndex } from "../shared/manifest"
+import { assetUrl, manifestUrl } from "../shared/asset-url"
+import {
+  buildManifestIndex,
+  normalizeLogicalPath,
+  parseManifestJson,
+} from "../shared/manifest"
+import type { ManifestIndex, ManifestObject } from "../shared/manifest"
 import {
   BOOT_STATE_ERROR,
   BOOT_STATE_READY,
+  isHigherPriority,
+  priorityRank,
   READ_ERROR_BAD_REQUEST,
   READ_ERROR_DOWNLOAD_FAILED,
   READ_ERROR_IO,
@@ -14,439 +19,330 @@ import {
 } from "../shared/protocol"
 import type {
   AssetPortToGameMessage,
-  AssetWorkerToMainMessage,
   DownloadStats,
+  FetchPriority,
   GamePortToAssetMessage,
-  SyncReadKind,
   ToAssetWorkerMessage,
   WorkerInitConfig,
 } from "../shared/protocol"
-import { createDownloadManager, DownloadError } from "./download-manager"
-import type { DownloadEntry } from "./download-manager"
-import { OpfsAssetCache, readStorageStats } from "./opfs-cache"
+import { Sha256 } from "../shared/sha256"
+import { OpfsAssetCache } from "./opfs-cache"
 
-class AssetInitError extends Schema.TaggedError<AssetInitError>()("AssetInitError", {
-  message: Schema.String,
-}) {}
-
-interface AssetServiceShape {
-  readonly readRange: (
-    kind: SyncReadKind,
-    id: string,
-    offset: number,
-    length: number
-  ) => Effect.Effect<Uint8Array, DownloadError>
+const [STATS_MS, MAX_RETRIES, RETRY_BASE, RETRY_MAX] = [250, 4, 250, 5000]
+const EMPTY_QUEUED = { onDemand: 0, boot: 0, background: 0 }
+type Entry = Pick<ManifestObject, "sha256" | "size" | "key">
+type Waiter = readonly [() => void, (err: Error) => void]
+interface Task {
+  readonly entry: Entry
+  readonly waiters: Array<Waiter>
+  priority: FetchPriority
+  active: boolean
 }
 
-export class AssetService extends Context.Service<AssetService, AssetServiceShape>()(
-  "portal2web/AssetService"
-) {}
+let [gen, concurrency] = [0, 3]
+let baseUrl = ""
+let index: ManifestIndex | null = null
+let cache: OpfsAssetCache | null = null
+let assetPort: MessagePort | null = null
+let control: SharedReadControl | null = null
+let genCtrl = new AbortController()
+let statsTimer: ReturnType<typeof setTimeout> | null = null
+let bootState: DownloadStats["bootState"] = "loading"
+let bootError: string | null = null
+const tasks = new Map<string, Task>()
+const completed = new Set<string>()
+const pendingReads: Array<GamePortToAssetMessage> = []
 
-interface RuntimeState {
-  readonly bootState: DownloadStats["bootState"]
-  readonly bootError: string | null
-  readonly onDemandReads: number
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
 }
 
-function entryForSha(index: ManifestIndex, sha: string): DownloadEntry {
-  const obj = index.objectsBySha.get(sha)
-  if (!obj) {
-    throw new Error(`manifest index missing sha256 ${sha}`)
+function sendGame(msg: AssetPortToGameMessage): void {
+  assetPort?.postMessage(msg)
+}
+
+function settle(task: Task, err?: Error): void {
+  const sha = task.entry.sha256
+  tasks.delete(sha)
+  if (err) {
+    task.waiters.forEach(([, rej]) => rej(err))
+    sendGame({ type: "objectError", sha256: sha, message: err.message })
+    return
   }
-  return entryFromObject(obj)
+  completed.add(sha)
+  task.waiters.forEach(([res]) => res())
+  sendGame({ type: "objectReady", sha256: sha })
 }
 
-interface AssetServiceLayerConfig {
-  readonly baseUrl: string
-  readonly maxConcurrency: number
-  readonly assetPort: MessagePort
-  readonly control: SharedReadControl
-  readonly postToMain: (message: AssetWorkerToMainMessage) => void
-}
-
-function toInitError(cause: unknown, context: string): AssetInitError {
-  const message = cause instanceof Error ? cause.message : String(cause)
-  return new AssetInitError({ message: `${context}: ${message}` })
-}
-
-function entryFromObject(obj: {
-  readonly sha256: string
-  readonly size: number
-  readonly key: string
-}): DownloadEntry {
-  return { sha256: obj.sha256, size: obj.size, key: obj.key }
-}
-
-function findMemoryImage(index: ManifestIndex, sha256: string): DownloadEntry | null {
-  const wasm = index.manifest.wasm.find((entry) => entry.memoryImage?.sha256 === sha256)
-  const image = wasm?.memoryImage
-  return image ? entryFromObject(image) : null
-}
-
-function classifyReadError(error: unknown): number {
-  if (error instanceof DownloadError) {
-    if (error.code === "not_found") {
-      return READ_ERROR_UNKNOWN_PATH
-    }
-    if (error.code === "io" || error.code === "hash") {
-      return READ_ERROR_IO
-    }
-    if (error.code === "download" || error.code === "quota") {
-      return READ_ERROR_DOWNLOAD_FAILED
-    }
-    if (error.code === "bad_request") {
-      return READ_ERROR_BAD_REQUEST
-    }
-  }
-  return READ_ERROR_IO
-}
-
-function fetchManifest(baseUrl: string): Effect.Effect<AssetManifest, AssetInitError> {
-  return Effect.gen(function* () {
-    const response = yield* Effect.tryPromise({
-      try: (signal) => fetch(manifestUrl(baseUrl), { signal, cache: "no-cache" }),
-      catch: (cause) => toInitError(cause, "manifest fetch failed"),
-    })
-    if (!response.ok) {
-      return yield* Effect.fail(
-        new AssetInitError({ message: `manifest fetch failed: HTTP ${response.status}` })
-      )
-    }
-    const text = yield* Effect.tryPromise({
-      try: () => response.text(),
-      catch: (cause) => toInitError(cause, "manifest read failed"),
-    })
-    return yield* Effect.try({
-      try: () => parseManifestJson(text),
-      catch: (cause) => toInitError(cause, "manifest validation failed"),
-    })
-  })
-}
-
-function makeAssetServiceLayer(
-  config: AssetServiceLayerConfig
-): Layer.Layer<AssetService, AssetInitError> {
-  return Layer.effect(
-    AssetService,
-    Effect.gen(function* () {
-      const manifest = yield* fetchManifest(config.baseUrl)
-      const index: ManifestIndex = buildManifestIndex(manifest)
-
-      const cache = new OpfsAssetCache()
-      const cacheResult = yield* Effect.tryPromise({
-        try: async () => {
-          await cache.open()
-          return cache.initialize(manifest)
-        },
-        catch: (cause) => toInitError(cause, "OPFS cache initialization failed"),
-      })
-      yield* Effect.addFinalizer(() => Effect.sync(() => cache.closeAllReadHandles()))
-
-      const runtimeRef = yield* Ref.make<RuntimeState>({
-        bootState: "downloading-critical",
-        bootError: null,
-        onDemandReads: 0,
-      })
-
-      const manager = yield* createDownloadManager({
-        baseUrl: config.baseUrl,
-        cache,
-        maxConcurrency: config.maxConcurrency,
-        initialReady: cacheResult.readyShas,
-        onObjectReady: (sha256) => {
-          config.assetPort.postMessage({
-            type: "objectReady",
-            sha256,
-          } satisfies AssetPortToGameMessage)
-        },
-        onObjectError: (sha256, error) => {
-          config.assetPort.postMessage({
-            type: "objectError",
-            sha256,
-            message: error.message,
-          } satisfies AssetPortToGameMessage)
-        },
-      })
-
-      config.assetPort.postMessage({
-        type: "manifest",
-        manifest,
-        readyShas: cacheResult.readyShas,
-      } satisfies AssetPortToGameMessage)
-      config.postToMain({ type: "ready", release: manifest.release })
-
-      yield* Effect.logInfo(
-        `manifest loaded release=${manifest.release} objects=${index.objectsBySha.size} critical=${index.criticalShas.length} background=${index.backgroundShas.length} cacheHits=${cacheResult.cacheHits} removed=${cacheResult.removedEntries}`
-      )
-
-      const totalBytes = [...index.objectsBySha.values()].reduce((sum, obj) => sum + obj.size, 0)
-
-      const computeStats = (): Effect.Effect<DownloadStats> =>
-        Effect.gen(function* () {
-          const snapshot = yield* manager.snapshot()
-          const storage = yield* Effect.promise(() =>
-            readStorageStats().catch(() => ({ usageBytes: 0, quotaBytes: 0 }))
-          )
-          const runtimeState = yield* Ref.get(runtimeRef)
-          const completed = new Set(snapshot.completed)
-          let criticalCompleted = 0
-          let bytesCompleted = 0
-          for (const sha of index.objectsBySha.keys()) {
-            if (completed.has(sha)) {
-              const size = index.objectsBySha.get(sha)?.size ?? 0
-              bytesCompleted += size
-              if (index.criticalShas.includes(sha)) {
-                criticalCompleted += 1
-              }
-            }
-          }
-          let backgroundCompleted = 0
-          for (const sha of index.backgroundShas) {
-            if (completed.has(sha)) {
-              backgroundCompleted += 1
-            }
-          }
-          let objectsCompleted = 0
-          for (const sha of index.objectsBySha.keys()) {
-            if (completed.has(sha)) {
-              objectsCompleted += 1
-            }
-          }
-          let bytesInFlight = 0
-          for (const running of snapshot.running) {
-            bytesInFlight += Math.min(running.written, running.size)
-          }
-          const failed = snapshot.failed.map((item) => ({
-            sha256: item.sha256,
-            key: index.objectsBySha.get(item.sha256)?.key ?? "unknown",
-            message: item.message,
-          }))
-          return {
-            release: manifest.release,
-            bootState: runtimeState.bootState,
-            bootError: runtimeState.bootError,
-            objectsTotal: index.objectsBySha.size,
-            objectsCompleted,
-            criticalTotal: index.criticalShas.length,
-            criticalCompleted,
-            backgroundTotal: index.backgroundShas.length,
-            backgroundCompleted,
-            bytesTotal: totalBytes,
-            bytesCompleted,
-            bytesInFlight,
-            cacheHits: cacheResult.cacheHits,
-            onDemandReads: runtimeState.onDemandReads,
-            active: snapshot.running.map((running) => ({
-              ...running,
-              logicalPath: index.shaToLogicalPaths.get(running.sha256)?.[0],
-            })),
-            failed,
-            queued: snapshot.queued,
-            storageUsageBytes: storage.usageBytes,
-            storageQuotaBytes: storage.quotaBytes,
-            updatedAt: Date.now(),
-          }
-        })
-
-      const readRange = (
-        kind: SyncReadKind,
-        id: string,
-        offset: number,
-        length: number
-      ): Effect.Effect<Uint8Array, DownloadError> =>
-        Effect.gen(function* () {
-          if (
-            !Number.isInteger(offset) ||
-            offset < 0 ||
-            !Number.isInteger(length) ||
-            length < 0 ||
-            length > SYNC_IO_CHUNK_BYTES
-          ) {
-            return yield* Effect.fail(
-              new DownloadError({
-                message: `invalid read request: offset=${offset} length=${length}`,
-                retryable: false,
-                code: "bad_request",
-              })
-            )
-          }
-          const entry =
-            kind === "asset"
-              ? index.assetByPath.get(normalizeLogicalPath(id))
-              : kind === "wasm"
-                ? index.wasmById.get(id)
-                : findMemoryImage(index, id)
-          if (!entry) {
-            return yield* Effect.fail(
-              new DownloadError({
-                message: `not in manifest: ${kind}:${id}`,
-                retryable: false,
-                code: "not_found",
-              })
-            )
-          }
-          yield* Ref.update(runtimeRef, (state) => ({
-            ...state,
-            onDemandReads: state.onDemandReads + 1,
-          }))
-          yield* manager.ensure(entryFromObject(entry), "onDemand")
-          if (offset >= entry.size || length === 0) {
-            return new Uint8Array(0)
-          }
-          const actualLength = Math.min(length, entry.size - offset)
-          return yield* Effect.tryPromise({
-            try: () => cache.readRange(entry.sha256, offset, actualLength),
-            catch: (cause) =>
-              new DownloadError({
-                message: `OPFS read failed for ${entry.key}: ${cause instanceof Error ? cause.message : String(cause)}`,
-                retryable: false,
-                code: "io",
-              }),
-          })
-        })
-
-      yield* Effect.forkScoped(
-        Effect.gen(function* () {
-          const criticalEntries = index.criticalShas.map((sha) => entryForSha(index, sha))
-          if (criticalEntries.length > 0) {
-            const results = yield* Effect.all(
-              criticalEntries.map((entry) => manager.ensure(entry, "boot")),
-              { concurrency: "unbounded", mode: "result" }
-            )
-            const firstFailure = results.find(Result.isFailure)
-            if (firstFailure) {
-              const message = firstFailure.failure.message
-              yield* Ref.update(runtimeRef, (state): RuntimeState => ({
-                ...state,
-                bootState: "error",
-                bootError: message,
-              }))
-              config.control.setBootState(BOOT_STATE_ERROR)
-              config.assetPort.postMessage({
-                type: "bootError",
-                message,
-              } satisfies AssetPortToGameMessage)
-              yield* Effect.logWarning(`critical asset download failed: ${message}`)
-              return
-            }
-          }
-          yield* Ref.update(runtimeRef, (state): RuntimeState => ({
-            ...state,
-            bootState: "ready",
-          }))
-          config.control.setBootState(BOOT_STATE_READY)
-          config.assetPort.postMessage({ type: "bootReady" } satisfies AssetPortToGameMessage)
-          yield* Effect.logInfo("critical assets ready; starting background downloads")
-
-          const backgroundEntries = index.backgroundShas.map((sha) => entryForSha(index, sha))
-          yield* Effect.forEach(backgroundEntries, (entry) => manager.submit(entry, "background"), {
-            discard: true,
-          })
-        })
-      )
-
-      yield* Effect.forkScoped(
-        Effect.gen(function* () {
-          while (true) {
-            const stats = yield* computeStats()
-            config.postToMain({ type: "stats", stats })
-            yield* Effect.sleep("250 millis")
-          }
-        })
-      )
-
-      return AssetService.of({ readRange })
-    })
-  )
-}
-
-function workerPostToMain(message: AssetWorkerToMainMessage): void {
-  self.postMessage(message)
-}
-
-function installAssetWorker(): void {
-  let runtime: ManagedRuntime.ManagedRuntime<AssetService, AssetInitError> | null = null
-  let service: AssetServiceShape | null = null
-  let control: SharedReadControl | null = null
-  let port: MessagePort | null = null
-  const pendingReads: Array<GamePortToAssetMessage> = []
-
-  const processRead = async (message: GamePortToAssetMessage): Promise<void> => {
-    if (!runtime || !service || !control) {
-      pendingReads.push(message)
-      return
-    }
-    try {
-      const bytes = await runtime.runPromise(
-        service.readRange(message.kind, message.id, message.offset, message.length)
-      )
-      if (bytes.byteLength > SYNC_IO_CHUNK_BYTES) {
-        throw new Error("read chunk exceeded SAB transfer buffer")
-      }
-      control.dataBytes.set(bytes)
-      control.completeRequest(message.requestId, { status: "ready", bytes: bytes.byteLength })
-    } catch (error) {
-      control.completeRequest(message.requestId, {
-        status: "error",
-        errorCode: classifyReadError(error),
-      })
-    }
-  }
-
-  self.addEventListener("message", (event: MessageEvent<ToAssetWorkerMessage>) => {
-    const message = event.data
-    if (message.type === "destroy") {
-      control?.setBootState(BOOT_STATE_ERROR)
-      void runtime?.dispose()
-      return
-    }
-    if (message.type !== "init") {
-      return
-    }
-    const init: { config: WorkerInitConfig } = { config: message.config }
-    control = new SharedReadControl(message.control)
-    port = message.assetPort
-    const currentPort = port
-    const currentControl = control
-    currentPort.onmessage = (event: MessageEvent<GamePortToAssetMessage>) => {
-      void processRead(event.data)
-    }
-    currentPort.start()
-
-    const layer = makeAssetServiceLayer({
-      baseUrl: init.config.assetBaseUrl,
-      maxConcurrency: init.config.maxConcurrency ?? 3,
-      assetPort: currentPort,
-      control: currentControl,
-      postToMain: workerPostToMain,
-    })
-    const rt = ManagedRuntime.make(layer)
-    runtime = rt
-    rt.runPromise(
-      Effect.gen(function* () {
-        return yield* AssetService
-      })
-    )
-      .then((svc) => {
-        service = svc
-        for (const pending of pendingReads.splice(0)) {
-          void processRead(pending)
+async function runTask(
+  g: number,
+  task: Task,
+  opfs: OpfsAssetCache
+): Promise<void> {
+  const { sha256: sha, key, size } = task.entry
+  const { signal } = genCtrl
+  try {
+    for (let retry = 0; ; retry += 1) {
+      try {
+        const hash = new Sha256()
+        const res = await fetch(assetUrl(baseUrl, key), { signal })
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} ${key}`)
         }
-      })
-      .catch((error: unknown) => {
-        const messageText = error instanceof Error ? error.message : String(error)
-        currentControl.setBootState(BOOT_STATE_ERROR)
-        currentPort.postMessage({
-          type: "bootError",
-          message: messageText,
-        } satisfies AssetPortToGameMessage)
-        currentPort.postMessage({
-          type: "fatal",
-          message: messageText,
-        } satisfies AssetPortToGameMessage)
-        workerPostToMain({ type: "fatal", message: messageText })
-      })
-  })
+        const got = await opfs.writeStream(sha, size, res.body, (sl) => {
+          hash.update(sl)
+        })
+        if (got !== size || hash.digestHex() !== sha) {
+          throw new Error(`corrupt ${key}: ${got}/${size}`)
+        }
+        break
+      } catch (error) {
+        if (g !== gen || signal.aborted) {
+          return
+        }
+        const msg = errMsg(error)
+        const quota =
+          error instanceof DOMException && error.name === "QuotaExceededError"
+        if (quota || /^HTTP 4(?!08|29)/.test(msg) || retry >= MAX_RETRIES) {
+          settle(task, new Error(`download ${key}: ${msg}`))
+          await opfs.removeObject(sha).catch(() => undefined)
+          return
+        }
+        const delay = Math.min(RETRY_BASE * 2 ** retry, RETRY_MAX)
+        await new Promise<void>((r) => {
+          setTimeout(r, delay)
+        })
+      }
+    }
+    if (g === gen) {
+      settle(task)
+    }
+  } finally {
+    task.active = false
+    if (g === gen) {
+      pump()
+    }
+  }
 }
 
-installAssetWorker()
+function pump(): void {
+  const [g, opfs] = [gen, cache]
+  while (g === gen && opfs) {
+    let running = 0
+    let next: Task | null = null
+    for (const t of tasks.values()) {
+      if (t.active) {
+        running += 1
+      } else if (
+        !next ||
+        priorityRank(t.priority) < priorityRank(next.priority)
+      ) {
+        next = t
+      }
+    }
+    if (!next || (running >= concurrency && next.priority !== "onDemand")) {
+      return
+    }
+    next.active = true
+    void runTask(g, next, opfs)
+  }
+}
+
+function enqueue(entry: Entry, priority: FetchPriority): Promise<void> {
+  if (completed.has(entry.sha256)) {
+    return Promise.resolve()
+  }
+  let task = tasks.get(entry.sha256)
+  if (!task) {
+    task = { entry, priority, waiters: [], active: false }
+    tasks.set(entry.sha256, task)
+  } else if (isHigherPriority(priority, task.priority)) {
+    task.priority = priority
+  }
+  const p = new Promise<void>((res, rej) => {
+    task.waiters.push([res, rej])
+  })
+  pump()
+  return p
+}
+
+async function processRead(msg: GamePortToAssetMessage): Promise<void> {
+  const [idx, opfs, ctrl] = [index, cache, control]
+  if (!idx || !opfs || !ctrl) {
+    pendingReads.push(msg)
+    return
+  }
+  const { requestId, kind, id, offset, length } = msg
+  function failRead(errorCode: number): void {
+    ctrl?.completeRequest(requestId, { status: "error", errorCode })
+  }
+  const bad =
+    !Number.isInteger(offset) ||
+    offset < 0 ||
+    !Number.isInteger(length) ||
+    length < 0 ||
+    length > SYNC_IO_CHUNK_BYTES
+  const entry = bad
+    ? undefined
+    : kind === "asset"
+      ? idx.assetByPath.get(normalizeLogicalPath(id))
+      : kind === "wasm"
+        ? idx.wasmById.get(id)
+        : idx.manifest.wasm.find((w) => w.memoryImage?.sha256 === id)
+            ?.memoryImage
+  if (bad || !entry) {
+    failRead(bad ? READ_ERROR_BAD_REQUEST : READ_ERROR_UNKNOWN_PATH)
+    return
+  }
+  let stage = READ_ERROR_DOWNLOAD_FAILED
+  try {
+    await enqueue(entry, "onDemand")
+    stage = READ_ERROR_IO
+    const len = Math.min(length, Math.max(0, entry.size - offset))
+    const bytes = await opfs.readRange(entry.sha256, offset, len)
+    ctrl.dataBytes.set(bytes)
+    ctrl.completeRequest(requestId, {
+      status: "ready",
+      bytes: bytes.byteLength,
+    })
+  } catch {
+    failRead(stage)
+  }
+}
+
+function emitStats(g: number): void {
+  const idx = index
+  if (g !== gen || !idx) {
+    return
+  }
+  let [done, critDone, bytesTotal, bytesDone] = [0, 0, 0, 0]
+  for (const [sha, o] of idx.objectsBySha) {
+    bytesTotal += o.size
+    if (completed.has(sha)) {
+      done += 1
+      bytesDone += o.size
+      critDone += o.priority === "critical" ? 1 : 0
+    }
+  }
+  const stats: DownloadStats = {
+    release: idx.manifest.release,
+    bootState,
+    bootError,
+    objectsTotal: idx.objectsBySha.size,
+    objectsCompleted: done,
+    criticalTotal: idx.criticalShas.length,
+    criticalCompleted: critDone,
+    backgroundTotal: idx.backgroundShas.length,
+    backgroundCompleted: done - critDone,
+    bytesTotal,
+    bytesCompleted: bytesDone,
+    bytesInFlight: 0,
+    cacheHits: 0,
+    onDemandReads: 0,
+    active: [],
+    failed: [],
+    queued: EMPTY_QUEUED,
+    storageUsageBytes: 0,
+    storageQuotaBytes: 0,
+    updatedAt: Date.now(),
+  }
+  postMessage({ type: "stats", stats })
+  statsTimer = setTimeout(() => emitStats(g), STATS_MS)
+}
+
+function resetWorker(): void {
+  gen += 1
+  genCtrl.abort()
+  genCtrl = new AbortController()
+  clearTimeout(statsTimer ?? undefined)
+  statsTimer = null
+  tasks.clear()
+  completed.clear()
+  pendingReads.length = 0
+  cache?.closeAllReadHandles()
+  ;[cache, index] = [null, null]
+}
+
+async function initService(g: number, cfg: WorkerInitConfig): Promise<void> {
+  const res = await fetch(manifestUrl(cfg.assetBaseUrl), { cache: "no-cache" })
+  if (!res.ok) {
+    throw new Error(`manifest load failed: HTTP ${res.status}`)
+  }
+  const manifest = parseManifestJson(await res.text())
+  const idx = buildManifestIndex(manifest)
+  const opfs = new OpfsAssetCache()
+  const readyShas = await opfs.initialize(idx.objectsBySha)
+  if (g !== gen) {
+    opfs.closeAllReadHandles()
+    return
+  }
+  baseUrl = cfg.assetBaseUrl
+  concurrency = Math.max(1, Math.floor(cfg.maxConcurrency ?? 3) || 1)
+  ;[index, cache, bootState, bootError] = [
+    idx,
+    opfs,
+    "downloading-critical",
+    null,
+  ]
+  readyShas.forEach((sha) => completed.add(sha))
+  sendGame({ type: "manifest", manifest, readyShas })
+  postMessage({ type: "ready", release: manifest.release })
+  pendingReads.splice(0).forEach((m) => {
+    void processRead(m)
+  })
+  emitStats(g)
+  const objects = [...idx.objectsBySha.values()]
+  const crit = objects.flatMap((o) =>
+    o.priority === "critical" ? [enqueue(o, "boot")] : []
+  )
+  const bad = (await Promise.allSettled(crit)).find(
+    (r) => r.status === "rejected"
+  )
+  if (g !== gen) {
+    return
+  }
+  if (bad) {
+    ;[bootState, bootError] = ["error", errMsg(bad.reason)]
+    control?.setBootState(BOOT_STATE_ERROR)
+    sendGame({ type: "bootError", message: bootError })
+    return
+  }
+  bootState = "ready"
+  control?.setBootState(BOOT_STATE_READY)
+  sendGame({ type: "bootReady" })
+  for (const o of objects) {
+    if (o.priority === "background") {
+      void enqueue(o, "background").catch(() => undefined)
+    }
+  }
+}
+
+addEventListener("message", (event: MessageEvent<ToAssetWorkerMessage>) => {
+  const msg = event.data
+  if (msg.type === "destroy") {
+    control?.setBootState(BOOT_STATE_ERROR)
+    resetWorker()
+    return
+  }
+  if (msg.type !== "init") {
+    return
+  }
+  resetWorker()
+  const g = gen
+  control = new SharedReadControl(msg.control)
+  assetPort = msg.assetPort
+  assetPort.onmessage = (ev: MessageEvent<GamePortToAssetMessage>) => {
+    void processRead(ev.data)
+  }
+  assetPort.start()
+  void initService(g, msg.config).catch((error: unknown) => {
+    if (g !== gen) {
+      return
+    }
+    const text = errMsg(error)
+    control?.setBootState(BOOT_STATE_ERROR)
+    sendGame({ type: "bootError", message: text })
+    sendGame({ type: "fatal", message: text })
+    postMessage({ type: "fatal", message: text })
+  })
+})

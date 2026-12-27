@@ -1,69 +1,7 @@
-/**
- * JSON descriptor contracts for the D3D9 shim command extensions (design 12).
- *
- * The descriptors are serialized as UTF-8 JSON in the shared wasm memory or
- * the GPU command staging arena and referenced by the fixed-size ring records
- * added in gpu-command.ts (CREATE_SHADER_MODULE / CREATE_RENDER_PIPELINE /
- * CREATE_SAMPLER / CREATE_BIND_GROUP / DRAW_PRIMITIVES). Only string/number
- * values cross the ring.
- */
-
-export type GpuVertexFormat =
-  | "uint8x2"
-  | "uint8x4"
-  | "sint8x2"
-  | "sint8x4"
-  | "unorm8x2"
-  | "unorm8x4"
-  | "snorm8x2"
-  | "snorm8x4"
-  | "uint16x2"
-  | "uint16x4"
-  | "sint16x2"
-  | "sint16x4"
-  | "unorm16x2"
-  | "unorm16x4"
-  | "snorm16x2"
-  | "snorm16x4"
-  | "float16x2"
-  | "float16x4"
-  | "float32"
-  | "float32x2"
-  | "float32x3"
-  | "float32x4"
-  | "uint32"
-  | "uint32x2"
-  | "uint32x3"
-  | "uint32x4"
-  | "sint32"
-  | "sint32x2"
-  | "sint32x3"
-  | "sint32x4"
-  | "unorm10-10-10-2"
-
-export type GpuPrimitiveTopology =
-  | "point-list"
-  | "line-list"
-  | "line-strip"
-  | "triangle-list"
-  | "triangle-strip"
-
-export type GpuBlendFactor =
-  | "zero"
-  | "one"
-  | "src"
-  | "one-minus-src"
-  | "src-alpha"
-  | "one-minus-src-alpha"
-  | "dst"
-  | "one-minus-dst"
-  | "dst-alpha"
-  | "one-minus-dst-alpha"
-  | "src-alpha-saturated"
-  | "constant"
-  | "one-minus-constant"
-
-export type GpuBlendOperation = "add" | "subtract" | "reverse-subtract" | "min" | "max"
+export type GpuVertexFormat = GPUVertexFormat
+export type GpuPrimitiveTopology = GPUPrimitiveTopology
+export type GpuBlendFactor = GPUBlendFactor
+export type GpuBlendOperation = GPUBlendOperation
 
 export interface GpuVertexAttributeDesc {
   readonly shaderLocation: number
@@ -73,43 +11,40 @@ export interface GpuVertexAttributeDesc {
 
 export interface GpuVertexBufferLayoutDesc {
   readonly arrayStride: number
-  readonly stepMode?: "vertex" | "instance"
+  readonly stepMode?: GPUVertexStepMode
   readonly attributes: ReadonlyArray<GpuVertexAttributeDesc>
 }
 
+interface GpuBlendComp {
+  readonly srcFactor: GpuBlendFactor
+  readonly dstFactor: GpuBlendFactor
+  readonly operation: GpuBlendOperation
+}
+
 export interface GpuColorTargetDesc {
-  /**
-   * `"canvas"` is replaced with the Render Worker's preferred canvas format,
-   * `"canvas-srgb"` with its sRGB view variant (if supported by the canvas).
-   */
   readonly format: "canvas" | "canvas-srgb" | GPUTextureFormat
   readonly blend?: {
-    readonly color: {
-      readonly srcFactor: GpuBlendFactor
-      readonly dstFactor: GpuBlendFactor
-      readonly operation: GpuBlendOperation
-    }
-    readonly alpha: {
-      readonly srcFactor: GpuBlendFactor
-      readonly dstFactor: GpuBlendFactor
-      readonly operation: GpuBlendOperation
-    }
+    readonly color: GpuBlendComp
+    readonly alpha: GpuBlendComp
   }
   readonly writeMask?: number
+}
+
+export interface GpuStencilFaceDesc {
+  readonly compare?: GPUCompareFunction
+  readonly failOp?: GPUStencilOperation
+  readonly depthFailOp?: GPUStencilOperation
+  readonly passOp?: GPUStencilOperation
 }
 
 export interface GpuDepthStencilDesc {
   readonly format: GPUTextureFormat
   readonly depthWriteEnabled?: boolean
-  readonly depthCompare?:
-    | "never"
-    | "less"
-    | "equal"
-    | "less-equal"
-    | "greater"
-    | "not-equal"
-    | "greater-equal"
-    | "always"
+  readonly depthCompare?: GPUCompareFunction
+  readonly stencilFront?: GpuStencilFaceDesc
+  readonly stencilBack?: GpuStencilFaceDesc
+  readonly stencilReadMask?: number
+  readonly stencilWriteMask?: number
 }
 
 export interface GpuRenderPipelineDesc {
@@ -120,9 +55,9 @@ export interface GpuRenderPipelineDesc {
   readonly colorTargets: ReadonlyArray<GpuColorTargetDesc>
   readonly primitive?: {
     readonly topology: GpuPrimitiveTopology
-    readonly stripIndexFormat?: "uint16" | "uint32"
-    readonly cullMode?: "none" | "front" | "back"
-    readonly frontFace?: "ccw" | "cw"
+    readonly stripIndexFormat?: GPUIndexFormat
+    readonly cullMode?: GPUCullMode
+    readonly frontFace?: GPUFrontFace
   }
   readonly depthStencil?: GpuDepthStencilDesc | null
   readonly multisample?: { readonly count: number }
@@ -130,12 +65,12 @@ export interface GpuRenderPipelineDesc {
 
 export interface GpuSamplerDesc {
   readonly label?: string
-  readonly addressModeU?: "clamp-to-edge" | "repeat" | "mirror-repeat"
-  readonly addressModeV?: "clamp-to-edge" | "repeat" | "mirror-repeat"
-  readonly addressModeW?: "clamp-to-edge" | "repeat" | "mirror-repeat"
-  readonly magFilter?: "nearest" | "linear"
-  readonly minFilter?: "nearest" | "linear"
-  readonly mipmapFilter?: "nearest" | "linear"
+  readonly addressModeU?: GPUAddressMode
+  readonly addressModeV?: GPUAddressMode
+  readonly addressModeW?: GPUAddressMode
+  readonly magFilter?: GPUFilterMode
+  readonly minFilter?: GPUFilterMode
+  readonly mipmapFilter?: GPUMipmapFilterMode
   readonly lodMinClamp?: number
   readonly lodMaxClamp?: number
   readonly maxAnisotropy?: number
@@ -148,7 +83,7 @@ export interface GpuBindGroupEntryDesc {
   readonly handle: number
   readonly offset?: number
   readonly size?: number
-  readonly dimension?: "1d" | "2d" | "2d-array" | "cube" | "cube-array" | "3d"
+  readonly dimension?: GPUTextureViewDimension
   readonly viewFormat?: GPUTextureFormat
   readonly baseMipLevel?: number
   readonly mipLevelCount?: number
@@ -156,14 +91,21 @@ export interface GpuBindGroupEntryDesc {
 
 export interface GpuBindGroupDesc {
   readonly label?: string
-  /** Pipeline handle whose auto layout provides the bind group layout. */
   readonly pipeline: number
   readonly group: number
   readonly entries: ReadonlyArray<GpuBindGroupEntryDesc>
 }
 
+export interface GpuRenderTargetRef {
+  readonly handle: number
+  readonly level?: number
+}
+
 export interface GpuDrawPrimitivesDesc {
   readonly pipeline: number
+  readonly renderTargets?: ReadonlyArray<GpuRenderTargetRef>
+  readonly depthStencilTarget?: GpuRenderTargetRef | null
+  readonly stencilReference?: number
   readonly vertexBuffers: ReadonlyArray<{
     readonly slot: number
     readonly handle: number
@@ -172,11 +114,14 @@ export interface GpuDrawPrimitivesDesc {
   }>
   readonly indexBuffer?: {
     readonly handle: number
-    readonly format: "uint16" | "uint32"
+    readonly format: GPUIndexFormat
     readonly offset?: number
     readonly size?: number
   }
-  readonly bindGroups: ReadonlyArray<{ readonly index: number; readonly handle: number }>
+  readonly bindGroups: ReadonlyArray<{
+    readonly index: number
+    readonly handle: number
+  }>
   readonly draw:
     | {
         readonly kind: "non-indexed"
@@ -216,13 +161,11 @@ export function encodeGpuDescriptor(descriptor: unknown): Uint8Array {
   return new TextEncoder().encode(JSON.stringify(descriptor))
 }
 
-function isGpuDescriptor<T>(value: unknown): value is T {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
+function isGpuDescriptor<T>(v: unknown): v is T {
+  return typeof v === "object" && v !== null && !Array.isArray(v)
 }
 
 export function decodeGpuDescriptor<T>(bytes: Uint8Array): T {
-  // TextDecoder.decode rejects SharedArrayBuffer-backed views in Chrome; copy
-  // the small descriptor payload before decoding.
   const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.slice()))
   if (!isGpuDescriptor<T>(parsed)) {
     throw new Error("gpu descriptor payload must be a JSON object")
